@@ -61,16 +61,54 @@ def _fire_job_queue_event() -> None:
 
 
 def _process_job(job: dict, session: requests.Session) -> None:
-    kind = job.get("kind")
-    _app.log(str(job))
-    if kind == "plate:cam":
-        camPlate.start(job, session)
-    elif kind == "box_tube":
-        camTube.start(job, session)
-    elif kind == "plate:arrange":
-        importPlate.start(job, session)
-    else:
-        raise ValueError(f"Unknown job type: {kind!r}")
+    from .workflows.job_status import send_job_error
+
+    if not job.get("claim_token"):
+        raise RuntimeError(
+            "Server does not support job claim tokens. Update WebUI and runner together."
+        )
+    scoped = requests.Session()
+    scoped.headers.update(session.headers)
+    scoped.headers.update(
+        {
+            "X-AutoCAM-Job-Id": str(job["id"]),
+            "X-AutoCAM-Claim-Token": job["claim_token"],
+        }
+    )
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def heartbeat():
+        heartbeat_session = requests.Session()
+        heartbeat_session.headers.update(scoped.headers)
+        while not stop.wait(20):
+            try:
+                result = heartbeat_session.post(
+                    BASE_URL + "/api/jobs/heartbeat", timeout=15
+                )
+                result.raise_for_status()
+            except Exception:
+                lost.set()
+                _queue_log(
+                    "Job heartbeat failed. The server will reject expired results."
+                )
+
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
+    try:
+        kind = job.get("kind")
+        if kind == "plate:cam":
+            camPlate.start(job, scoped)
+        elif kind == "box_tube":
+            camTube.start(job, scoped)
+        elif kind == "plate:arrange":
+            importPlate.start(job, scoped)
+        else:
+            send_job_error(scoped, "Unsupported job kind")
+    finally:
+        stop.set()
+        worker.join(timeout=16)
+        scoped.close()
 
 
 class _JobQueueEventHandler(adsk.core.CustomEventHandler):
@@ -274,6 +312,7 @@ def handleServer(temp_dir: str, stop_event: threading.Event):
             if response.status_code == 204:
                 stop_event.wait(0.5)
                 continue
+            response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict):
                 raise TypeError(f"Unexpected job payload type: {type(data)}")
@@ -281,13 +320,6 @@ def handleServer(temp_dir: str, stop_event: threading.Event):
             if not isinstance(payload, dict):
                 payload = {}
                 data["payload"] = payload
-            try:
-                if isinstance(payload, dict) and payload.get("assignments"):
-                    setupTemp.downloadFiles(temp_dir, data, session)
-            except Exception:
-                _queue_log(
-                    f"Error downloading files:\n{traceback.format_exc()}"
-                )
 
             if stop_event.is_set():
                 break

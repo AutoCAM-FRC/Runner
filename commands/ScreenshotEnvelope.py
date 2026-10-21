@@ -33,14 +33,14 @@ def screenshotEnvelope(
     length_cm = float(length_in) * 2.54
     width_cm = float(width_in) * 2.54
 
-    cx, cy, cz = 40.0 + length_cm / 2, -1.27 + width_cm / 2, 0.0
+    cx, cy, cz = 40.0 + length_cm / 2, width_cm / 2, 0.0
 
     out_w = 800
     if length_cm <= 0 or width_cm <= 0:
         raise ValueError(
             f"Invalid plate size: length={length_in!r}, width={width_in!r}"
         )
-    out_h = int(round(out_w * (width_cm / length_cm)))
+    out_h = max(64, min(4096, int(round(out_w * (width_cm / length_cm)))))
 
     _pump_events_for(settle_s)
 

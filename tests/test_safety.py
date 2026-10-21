@@ -1,0 +1,325 @@
+import importlib.util
+import pathlib
+import random
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def module(name, file):
+    spec = importlib.util.spec_from_file_location(name, ROOT / file)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+s = module("safety", "lib/job_safety.py")
+tools = module("template_tools", "workflows/templateTools.py")
+
+
+class SafetyTests(unittest.TestCase):
+    def test_bad_dimensions(self):
+        for value in (0, -1, float("nan"), float("inf"), None, True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                s.positive(value, "dimension")
+
+    def test_thickness(self):
+        self.assertEqual(s.check_thickness(0.125, 0.125, 0.126), 0.125)
+        for args in ((0.5, 0.125, 0.125), (0.125, 0.125, 0.124)):
+            with self.assertRaises(ValueError):
+                s.check_thickness(*args)
+
+    def test_assignments(self):
+        for rows in (
+            [],
+            [{"part_id": 1, "quantity": 1.5}],
+            [{"part_id": 1, "quantity": 1}] * 2,
+        ):
+            with self.assertRaises(ValueError):
+                s.assignments({"assignments": rows})
+
+    def test_stock(self):
+        with self.assertRaises(ValueError):
+            s.stock(
+                {
+                    "length": 24,
+                    "width": 48,
+                    "true_depth": 0.1,
+                    "category": {"thickness": 0.125, "material": "AL 6061"},
+                }
+            )
+
+    def test_overflow_and_oversized(self):
+        result = s.pack_rectangles(
+            [{"index": i, "length": 1, "width": 1} for i in range(3)], 2.1, 2.1
+        )
+        self.assertEqual(len(result["placed"]), 1)
+        self.assertEqual(len(result["excess"]), 2)
+        self.assertEqual(
+            s.pack_rectangles([{"index": 0, "length": 8, "width": 8}], 5, 5)[
+                "oversized"
+            ],
+            [0],
+        )
+
+    def test_packing_never_overlaps_or_exceeds_sheet(self):
+        rng = random.Random(361)
+        for _ in range(500):
+            length, width = rng.uniform(2, 30), rng.uniform(2, 30)
+            rows = [
+                {
+                    "index": i,
+                    "length": rng.uniform(0.1, 10),
+                    "width": rng.uniform(0.1, 10),
+                }
+                for i in range(25)
+            ]
+            result = s.pack_rectangles(rows, length, width)
+            self.assertEqual(
+                len(result["placed"])
+                + len(result["excess"])
+                + len(result["oversized"]),
+                len(rows),
+            )
+            placed = result["placed"]
+            for i, a in enumerate(placed):
+                self.assertGreaterEqual(a["x"], 0.5 - 1e-8)
+                self.assertGreaterEqual(a["y"], 0.5 - 1e-8)
+                self.assertLessEqual(a["x"] + a["length"], length - 0.5 + 1e-8)
+                self.assertLessEqual(a["y"] + a["width"], width - 0.5 + 1e-8)
+                for b in placed[i + 1 :]:
+                    separated = (
+                        a["x"] + a["length"] + 0.26 <= b["x"] + 1e-8
+                        or b["x"] + b["length"] + 0.26 <= a["x"] + 1e-8
+                        or a["y"] + a["width"] + 0.26 <= b["y"] + 1e-8
+                        or b["y"] + b["width"] + 0.26 <= a["y"] + 1e-8
+                    )
+                    self.assertTrue(separated)
+
+    def test_material_named_default(self):
+        tool = {
+            "description": "6061Al 4mm End Mill",
+            "start-values": {"presets": [{"name": "Default preset"}]},
+        }
+        self.assertEqual(
+            tools._choose_preset(tool, "Aluminum")["name"], "Default preset"
+        )
+        with self.assertRaises(ValueError):
+            tools._choose_preset(tool, "Polycarbonate")
+        tool["description"] = "NotCorrect!"
+        with self.assertRaises(ValueError):
+            tools._choose_preset(tool, "Aluminum")
+
+    def test_no_wrong_material_fallback(self):
+        tool = {"start-values": {"presets": [{"name": "Aluminum 6061"}]}}
+        with self.assertRaises(ValueError):
+            tools._choose_preset(tool, "Polycarbonate")
+        self.assertEqual(tools._choose_preset(tool, "AL 6061")["name"], "Aluminum 6061")
+
+
+class TemplateTests(unittest.TestCase):
+    def test_units_and_operation_presets(self):
+        import tempfile, json, xml.etree.ElementTree as ET
+
+        def tool(guid, diameter, kind="flat end mill", unit="inches"):
+            return {
+                "guid": guid,
+                "description": "Aluminum " + guid,
+                "type": kind,
+                "unit": unit,
+                "geometry": {"DC": diameter, "LCF": 0.5, "OAL": 2},
+                "start-values": {
+                    "presets": [
+                        {
+                            "guid": "preset-" + guid,
+                            "name": "Aluminum",
+                            "n": 18000,
+                            "v_f": 50,
+                            "v_f_plunge": 15,
+                            "stepdown": 0.015,
+                        }
+                    ]
+                },
+            }
+
+        library = {
+            "data": [
+                tool("small", 0.125),
+                tool("large-metric", 6, unit="millimeters"),
+                tool("drill-a", 0.196, "drill"),
+                tool("drill-b", 0.159, "drill"),
+            ]
+        }
+        self.assertAlmostEqual(tools._tool_diameter(library["data"][1]), 6 / 25.4)
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "tools.json"
+            path.write_text(json.dumps(library))
+            output = pathlib.Path(folder) / "patched.xml"
+            for template in ("Plates", "boxtubes"):
+                tools.patch_cam_template_with_tool_libraries(
+                    str(ROOT / "templates" / (template + ".f3dhsm-template")),
+                    str(output),
+                    [str(path)],
+                    material_name="Aluminum",
+                )
+                root = ET.parse(output).getroot()
+                ns = {"n": tools._TEMPLATE_NS}
+                operations = list(root)
+                self.assertEqual(
+                    sum(t.get("strategy") == "drill" for t in operations), 2
+                )
+                self.assertFalse(
+                    any(t.get("description") == "Suppress" for t in operations)
+                )
+                pockets = [
+                    t
+                    for t in operations
+                    if t.get("strategy") in ("pocket_new", "pocket2d")
+                ]
+                self.assertEqual(len(pockets), 1)
+                for pocket in pockets:
+                    self.assertEqual(pocket.find("n:tool", ns).get("guid"), "small")
+                    params = {
+                        p.get("name"): p.get("expression")
+                        for p in pocket.findall("n:parameter", ns)
+                    }
+                    self.assertEqual(params["tool_feedCutting"], "50.0 in/min")
+                    self.assertEqual(params["useRestMachining"], "false")
+                    self.assertEqual(params["useStockToLeave"], "false")
+
+
+class ExportTests(unittest.TestCase):
+    def exporter(self, folder, fail=False, write=True):
+        import sys, types
+        from unittest.mock import patch
+
+        package = types.ModuleType("reviewrunner")
+        package.__path__ = [str(ROOT)]
+        config = types.ModuleType("reviewrunner.config")
+        config.TOOLS_PATH = folder
+        config.FINAL_PATH = folder
+        operations = [
+            types.SimpleNamespace(
+                name="Pocket",
+                isSuppressed=False,
+                isGenerating=False,
+                isToolpathValid=True,
+                hasToolpath=True,
+                hasError=False,
+                error="",
+                warning="",
+            )
+            for _ in range(2)
+        ]
+        cam = types.SimpleNamespace(
+            setups=[types.SimpleNamespace(name="Setup", operations=operations)]
+        )
+        names = []
+
+        def post(op, request):
+            names.append(request.stem)
+            if fail:
+                raise RuntimeError("Injected post failure")
+            if write:
+                pathlib.Path(request.folder, request.stem + ".nc").write_text(
+                    "G0 X0 Y0"
+                )
+            return True
+
+        cam.postProcess = post
+        core = types.ModuleType("adsk.core")
+        core.Application = types.SimpleNamespace(
+            get=lambda: types.SimpleNamespace(
+                activeDocument=types.SimpleNamespace(
+                    products=types.SimpleNamespace(itemByProductType=lambda _: cam)
+                )
+            )
+        )
+        adsk = types.ModuleType("adsk")
+        adsk.core = core
+        cammod = types.ModuleType("adsk.cam")
+        adsk.cam = cammod
+        cammod.CAM = types.SimpleNamespace(cast=lambda c: c)
+        cammod.PostOutputUnitOptions = types.SimpleNamespace(MillimetersOutput=1)
+        cammod.PostProcessInput = types.SimpleNamespace(
+            create=lambda stem, post, folder, unit: types.SimpleNamespace(
+                stem=stem, folder=folder, isOpenInEditor=False
+            )
+        )
+        pathlib.Path(folder, "machine_1.cps").write_text("// test fixture")
+        with patch.dict(
+            sys.modules,
+            {
+                "reviewrunner": package,
+                "reviewrunner.config": config,
+                "adsk": adsk,
+                "adsk.core": core,
+                "adsk.cam": cammod,
+            },
+        ):
+            spec = importlib.util.spec_from_file_location(
+                "reviewrunner.commands.NewNCProgram", ROOT / "commands/NewNCProgram.py"
+            )
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+        return m, names, operations
+
+    def test_post_failure_aborts_bundle(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            exporter, names, _ = self.exporter(folder, fail=True)
+            with self.assertRaisesRegex(RuntimeError, "Injected"):
+                exporter.export("job", 1)
+            self.assertFalse(pathlib.Path(folder, "job", "manifest.json").exists())
+
+    def test_unique_files_and_manifest(self):
+        import tempfile, json
+
+        with tempfile.TemporaryDirectory() as folder:
+            exporter, names, _ = self.exporter(folder)
+            result = exporter.export("job", 1)
+            self.assertEqual(len(result), 2)
+            self.assertEqual(len(set(names)), 2)
+            self.assertTrue(
+                json.loads(pathlib.Path(folder, "job", "manifest.json").read_text())[
+                    "review_required"
+                ]
+            )
+
+    def test_post_without_output_is_failure(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            exporter, _, _ = self.exporter(folder, write=False)
+            with self.assertRaisesRegex(ValueError, "No nonempty NC"):
+                exporter.export("job", 1)
+
+    def test_error_or_missing_toolpath_is_never_posted(self):
+        import tempfile
+
+        for field, value in [
+            ("hasError", True),
+            ("hasToolpath", False),
+            ("error", "Generation failed"),
+        ]:
+            with tempfile.TemporaryDirectory() as folder:
+                exporter, names, operations = self.exporter(folder)
+                setattr(operations[0], field, value)
+                with self.assertRaises(ValueError):
+                    exporter.export("job", 1)
+                self.assertEqual(names, [])
+
+    def test_invalid_toolpath_is_never_posted(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            exporter, names, operations = self.exporter(folder)
+            operations[0].isToolpathValid = False
+            with self.assertRaises(ValueError):
+                exporter.export("job", 1)
+            self.assertEqual(names, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,111 +1,91 @@
-# Author-
-# Description-
-import adsk.core, adsk.fusion, adsk.cam, traceback
-from ..config import *
-import os
+"""Export every validated operation once; incomplete bundles are never successful."""
+
+import hashlib
 import json
+import os
 import re
-import time
-
-
-def get_tool_diameter(toolpath):
-    """Get tool diameter in inches from a toolpath"""
-    try:
-        value = toolpath.tool.parameters.itemByName("tool_diameter").value
-        return value.value / 2.54  # Convert from cm to inches
-    except Exception:
-        return 0
-
-
-def _format_tool_label(toolpath):
-    """Create a filename-friendly label from the tool diameter."""
-    try:
-        value = toolpath.tool.parameters.itemByName("tool_diameter").value.value
-    except Exception:
-        return "0"
-    inches = value / 2.54
-    numbers_only = re.sub(r"[^0-9]", "", str(inches))
-    if not numbers_only:
-        numbers_only = "0"
-    try:
-        formatted = f"{float(numbers_only):3.2f}"
-    except Exception:
-        formatted = numbers_only
-    label = formatted.replace(".", "").strip("0")
-    return label or "0"
+import adsk.core
+import adsk.cam
+from ..config import TOOLS_PATH, FINAL_PATH
+from ..lib.job_safety import JobValidationError
 
 
 def export(name, machine):
-    ui = None
-    app = adsk.core.Application.get()
-    ui = app.userInterface
-    design = app.activeProduct
-
-    # Ensure we are in the CAM workspace
-    cam = adsk.cam.CAM.cast(design)
-    allSetups = cam.setups
-    absolutePath = os.path.join(TOOLS_PATH, f"machine_{machine}.cps")
-    folder_path = os.path.join(FINAL_PATH, name)
-    if not os.path.exists(folder_path):
-        os.makedirs(folder_path)
-    for setup in allSetups:
-        releventToolpaths = {
-            "Drills": [],
-            "Pocket": [],
-            "Profile": [],
-        }
-        for toolpath in setup.operations:
-            if toolpath.name == "Suppress":
+    cam = adsk.cam.CAM.cast(
+        adsk.core.Application.get().activeDocument.products.itemByProductType(
+            "CAMProductType"
+        )
+    )
+    post = os.path.join(TOOLS_PATH, f"machine_{int(machine)}.cps")
+    if not os.path.isfile(post):
+        raise JobValidationError("Machine post processor is missing.")
+    directory = os.path.join(FINAL_PATH, str(name))
+    os.makedirs(directory, exist_ok=True)
+    if os.listdir(directory):
+        raise JobValidationError("Export directory must be empty for this job.")
+    manifest = []
+    for si, setup in enumerate(cam.setups):
+        for oi, operation in enumerate(setup.operations):
+            if operation.name == "Suppress" or operation.isSuppressed:
                 continue
-            if toolpath.strategy == "drill":
-                releventToolpaths["Drills"].append(toolpath)
-            elif toolpath.strategy == "pocket_clearing":
-                releventToolpaths["Pocket"].append(toolpath)
-            else:
-                releventToolpaths["Profile"].append(toolpath)
-
-        # Sort drills by diameter ascending (smallest first)
-        releventToolpaths["Drills"].sort(key=get_tool_diameter)
-        # Sort pockets by diameter descending (largest first)
-        releventToolpaths["Pocket"].sort(key=get_tool_diameter, reverse=True)
-
-        for toolpath in releventToolpaths["Drills"]:
-            postProcessInput = adsk.cam.PostProcessInput.create(
-                setup.name[0] + str(toolpath.name).split(" ")[0],
-                absolutePath,
-                folder_path,
-                adsk.cam.PostOutputUnitOptions.MillimetersOutput,
-            )
-            postProcessInput.isOpenInEditor = False
-            cam.postProcess(toolpath, postProcessInput)
-        for toolpath in releventToolpaths["Pocket"]:
-            tool = _format_tool_label(toolpath)
-            postProcessInput = adsk.cam.PostProcessInput.create(
-                setup.name[0] + tool + "Pocket",
-                absolutePath,
-                folder_path,
-                adsk.cam.PostOutputUnitOptions.MillimetersOutput,
-            )
-            postProcessInput.isOpenInEditor = False
-            try:
-                cam.postProcess(toolpath, postProcessInput)
-            except Exception:
-                app.log(
-                    "Failed to post process pocket toolpath:\n{}".format(
-                        traceback.format_exc()
-                    )
+            if (
+                operation.isGenerating
+                or not operation.isToolpathValid
+                or not operation.hasToolpath
+                or operation.hasError
+                or str(operation.error or "")
+                or str(operation.warning or "")
+            ):
+                raise JobValidationError(
+                    f"Cannot export unverified operation {operation.name!r}."
                 )
-
-        for toolpath in releventToolpaths["Profile"]:
-            tool = _format_tool_label(toolpath)
-            postProcessInput = adsk.cam.PostProcessInput.create(
-                setup.name[0] + tool + "Profile",
-                absolutePath,
-                folder_path,
-                adsk.cam.PostOutputUnitOptions.MillimetersOutput,
+            label = (
+                re.sub(r"[^A-Za-z0-9_-]+", "_", operation.name).strip("_")[:40]
+                or "operation"
             )
-            postProcessInput.isOpenInEditor = False
-            cam.postProcess(
-                toolpath,
-                postProcessInput,
+            stem = f"s{si + 1:02d}_op{oi + 1:03d}_{label}"
+            before = set(os.listdir(directory))
+            request = adsk.cam.PostProcessInput.create(
+                stem, post, directory, adsk.cam.PostOutputUnitOptions.MillimetersOutput
             )
+            request.isOpenInEditor = False
+            if cam.postProcess(operation, request) is False:
+                raise JobValidationError(f"Post processor rejected {operation.name!r}.")
+            files = set(os.listdir(directory)) - before
+            output = [
+                f
+                for f in files
+                if os.path.splitext(f)[0] == stem
+                and os.path.splitext(f)[1].lower()
+                not in (".log", ".err", ".json", ".xml", ".html")
+                and os.path.getsize(os.path.join(directory, f)) > 0
+            ]
+            if not output:
+                raise JobValidationError(
+                    f"No nonempty NC output for {operation.name!r}."
+                )
+            for filename in output:
+                with open(os.path.join(directory, filename), "rb") as stream:
+                    digest = hashlib.sha256(stream.read()).hexdigest()
+                manifest.append(
+                    {
+                        "setup": setup.name,
+                        "operation": operation.name,
+                        "file": filename,
+                        "sha256": digest,
+                    }
+                )
+    if not manifest:
+        raise JobValidationError("No NC programs were exported.")
+    with open(os.path.join(directory, "manifest.json"), "w", encoding="utf8") as stream:
+        json.dump(
+            {
+                "version": 1,
+                "review_required": True,
+                "verification": "toolpath/export checks only; machine simulation and workholding review required",
+                "programs": manifest,
+            },
+            stream,
+            indent=2,
+        )
+    return manifest
