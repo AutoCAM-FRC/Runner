@@ -35,7 +35,9 @@ def start(data, session):
                 )
             body = body_for(occurrences[0])
             planar = sum(
-                f.geometry.objectType == adsk.core.Plane.classType() for f in body.faces
+                f.geometry is not None
+                and f.geometry.objectType == adsk.core.Plane.classType()
+                for f in body.faces
             )
             if planar < 8:
                 raise JobValidationError(
