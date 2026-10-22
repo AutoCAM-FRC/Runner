@@ -297,7 +297,8 @@ def _startup_key_gate(
 def handleServer(temp_dir: str, stop_event: threading.Event):
     while not stop_event.is_set():
         try:
-            time.sleep(5)
+            if stop_event.wait(5):
+                break
             if _job_processing.is_set() or not _job_queue.empty():
                 stop_event.wait(0.2)
                 continue

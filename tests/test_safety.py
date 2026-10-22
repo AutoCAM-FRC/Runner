@@ -321,5 +321,53 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(names, [])
 
 
+class PollingTests(unittest.TestCase):
+    def test_stopping_runner_interrupts_poll_delay(self):
+        import ast
+        import queue
+        import threading
+        import time
+        import types
+
+        # Exercise the production function without loading Fusion's GUI modules.
+        tree = ast.parse((ROOT / "test.py").read_text())
+        function = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "handleServer"
+        )
+        calls = []
+        namespace = {
+            "threading": threading,
+            "time": time,
+            "_job_processing": threading.Event(),
+            "_job_queue": queue.Queue(),
+            "session": types.SimpleNamespace(
+                post=lambda *a, **k: (
+                    calls.append(1) or types.SimpleNamespace(status_code=204)
+                )
+            ),
+            "BASE_URL": "https://example.invalid",
+            "_queue_log": lambda _: None,
+        }
+        exec(
+            compile(ast.Module(body=[function], type_ignores=[]), "test.py", "exec"),
+            namespace,
+        )
+        stopped = threading.Event()
+        worker = threading.Thread(
+            target=namespace["handleServer"], args=("", stopped), daemon=True
+        )
+        worker.start()
+        time.sleep(0.03)
+        stopped.set()
+        worker.join(timeout=0.25)
+        self.assertFalse(
+            worker.is_alive(),
+            "Stopping must interrupt the polling delay before runner state is reset",
+        )
+        self.assertEqual(calls, [], "A stopped runner must not claim another job")
+
+
 if __name__ == "__main__":
     unittest.main()
