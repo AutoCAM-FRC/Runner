@@ -6,7 +6,6 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Iterable, Optional, Tuple
 
-
 _TEMPLATE_NS = "http://www.hsmworks.com/namespace/hsmworks/document/template"
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d+|\d+|\.\d+)(?:[eE][-+]?\d+)?")
 
@@ -94,9 +93,11 @@ def _material_aliases(material_name: str) -> list[str]:
 def _matches_material(text, aliases):
     return any(
         re.search(
-            (r"(?<!\d)" + re.escape(alias) + r"(?!\d)")
-            if alias.isdigit()
-            else (r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])"),
+            (
+                (r"(?<!\d)" + re.escape(alias) + r"(?!\d)")
+                if alias.isdigit()
+                else (r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])")
+            ),
             text,
         )
         for alias in aliases
@@ -147,6 +148,39 @@ def _tool_diameter(tool: dict) -> Optional[float]:
     if diameter is None or not math.isfinite(diameter) or diameter <= 0:
         raise ValueError("Selected tool has no valid cutting diameter.")
     return diameter / _tool_units(tool)[1]
+
+
+def validate_template_tool_reach(template_path: str, required_depth_inches: float):
+    """Check cutters actually assigned by the template, including normalized units.
+
+    A valid Fusion toolpath does not prove that the listed flute reaches the cut.
+    This conservative gate cannot validate holder clearance or installed stickout.
+    """
+    if not math.isfinite(required_depth_inches) or required_depth_inches <= 0:
+        raise ValueError("Required cutting depth must be positive and finite.")
+    root = ET.parse(template_path).getroot()
+    for operation in root.findall(f".//{_q('template')}"):
+        if operation.get("description") == "Suppress":
+            continue
+        tool = operation.find(_q("tool"))
+        if tool is None:
+            raise ValueError(
+                "CAM operation has no tool. Choose a complete tool library."
+            )
+        body = tool.find(_q("body"))
+        flute = _parse_number(body.get("flute-length")) if body is not None else None
+        if flute is None or not math.isfinite(flute) or flute <= 0:
+            raise ValueError(
+                "Selected cutting tool needs a valid flute length. Correct the tool library before CAM."
+            )
+        flute_inches = flute / _tool_units({"unit": tool.get("unit")})[1]
+        if flute_inches + 1e-6 < required_depth_inches:
+            raise ValueError(
+                f"Tool for {operation.get('description', 'cutting operation')!r} has flute length "
+                f"{flute_inches:.4f} in, shorter than the required cut depth "
+                f"{required_depth_inches:.4f} in. Select a cutter with sufficient cutting length "
+                "or use a reviewed manual setup. Verify holder clearance and actual stickout in Fusion."
+            )
 
 
 def _tool_matches_keyword(tool: dict, keywords: Iterable[str]) -> bool:

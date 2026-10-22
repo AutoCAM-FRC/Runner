@@ -25,7 +25,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_thickness(self):
         self.assertEqual(s.check_thickness(0.125, 0.125, 0.126), 0.125)
-        for args in ((0.5, 0.125, 0.125), (0.125, 0.125, 0.124)):
+        for args in ((0.5, 0.125, 0.125), (0.125, 0.125, 0.124), (0.125, 0.125, 0.25)):
             with self.assertRaises(ValueError):
                 s.check_thickness(*args)
 
@@ -118,6 +118,35 @@ class SafetyTests(unittest.TestCase):
 
 
 class TemplateTests(unittest.TestCase):
+    def test_template_tool_reach_in_inches_and_millimeters(self):
+        import tempfile
+
+        for unit, flute in (("inches", "0.3937007874"), ("millimeters", "10")):
+            with self.subTest(unit=unit), tempfile.TemporaryDirectory() as folder:
+                path = pathlib.Path(folder) / "template.xml"
+                path.write_text(
+                    f'<templates xmlns="{tools._TEMPLATE_NS}">'
+                    f'<template description="Contour" strategy="contour2d">'
+                    f'<tool unit="{unit}"><body flute-length="{flute}"/></tool>'
+                    "</template></templates>"
+                )
+                tools.validate_template_tool_reach(str(path), 0.125)
+                with self.assertRaisesRegex(ValueError, "flute length.*shorter"):
+                    tools.validate_template_tool_reach(str(path), 1.0)
+
+    def test_template_tool_reach_requires_a_known_cutting_length(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "template.xml"
+            path.write_text(
+                f'<templates xmlns="{tools._TEMPLATE_NS}">'
+                '<template description="Contour" strategy="contour2d">'
+                '<tool unit="inches"><body/></tool></template></templates>'
+            )
+            with self.assertRaisesRegex(ValueError, "valid flute length"):
+                tools.validate_template_tool_reach(str(path), 0.125)
+
     def test_units_and_operation_presets(self):
         import tempfile, json, xml.etree.ElementTree as ET
 

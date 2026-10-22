@@ -75,6 +75,12 @@ def check_thickness(
         raise JobValidationError(
             f"Stock ({actual:.4f} in) is thinner than the model ({measured:.4f} in)."
         )
+    if actual - measured > tolerance + 1e-6:
+        raise JobValidationError(
+            f"Stock ({actual:.4f} in) is thicker than the model ({measured:.4f} in) "
+            f"by more than {tolerance:.4f} in. Automatic plate CAM has no facing operation. "
+            "Use matching stock or face it to thickness with a reviewed manual setup."
+        )
     return measured
 
 

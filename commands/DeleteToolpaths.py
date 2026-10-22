@@ -55,8 +55,18 @@ def DeleteToolpaths(*, has_pockets=True):
                 or warning
                 or error
             ):
+                guidance = "Correct the reported geometry/tooling issue in Fusion and regenerate."
+                if op.strategy in ("pocket_new", "pocket2d", "pocket_clearing") and (
+                    "empty" in (error + warning).lower()
+                    or "too small" in (error + warning).lower()
+                ):
+                    guidance = (
+                        "A pocket or hole may be too small for this cutter and its ramp entry. "
+                        "Select a smaller end mill or review the ramp settings and feature coverage in Fusion. "
+                        "Automatic CAM will not assume an empty operation is complete."
+                    )
                 raise JobValidationError(
-                    f"Toolpath {op.name!r} needs review: {error or warning or 'invalid toolpath'}"
+                    f"Toolpath {op.name!r} needs review: {error or warning or 'invalid toolpath'} {guidance}"
                 )
             count += 1
     if not count:

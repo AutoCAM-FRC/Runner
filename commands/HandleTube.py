@@ -163,6 +163,12 @@ def handleTube(template_filename: str, orientation: str = None):
     from .TubeGeometry import prepare, direction, lines
 
     body, walls = prepare(occ)
+    from ..workflows.templateTools import validate_template_tool_reach
+
+    # The tube operations deliberately break through the measured wall by 0.125 cm.
+    validate_template_tool_reach(
+        template_path, (max(thickness for _, thickness in walls) + 0.125) / 2.54
+    )
     ordered_faces = [face for face, thickness in walls]
     wall_depths = {face.entityToken: thickness for face, thickness in walls}
 

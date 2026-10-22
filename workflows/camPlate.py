@@ -15,6 +15,7 @@ from .templateTools import (
     patch_cam_template_with_tool_libraries,
     _tool_diameter,
     _is_endmill_tool,
+    validate_template_tool_reach,
 )
 from .job_status import ensure_completion_response, send_job_error
 
@@ -69,6 +70,7 @@ def start(data, session):
                 raise JobValidationError(
                     "Required template tools are missing from the selected libraries."
                 )
+            validate_template_tool_reach(patched, current["true_depth"])
             # Do not allow a selected cutter to violate the approved layout gap.
             for path in libraries:
                 with open(path, encoding="utf8") as stream:
