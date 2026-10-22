@@ -37,7 +37,15 @@ def prepare(occ):
     normal = max(sides, key=lambda f: f.area).geometry.normal.copy()
     normal.normalize()
     cross = longitudinal.crossProduct(normal)
+    if cross.length < TOL:
+        raise JobValidationError(
+            "Cannot determine perpendicular tube axes. Use manual CAM."
+        )
     cross.normalize()
+    # STEP edge directions can contain tiny residual components. Recompute the
+    # third axis to keep the transform orthonormal at Fusion's rigid-body tolerance.
+    normal = cross.crossProduct(longitudinal)
+    normal.normalize()
     rotation = adsk.core.Matrix3D.create()
     rotation.setWithArray(
         [
