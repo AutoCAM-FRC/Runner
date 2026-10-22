@@ -16,20 +16,29 @@ def direction(edge):
 
 def lines(face):
     return [
-        e for e in face.edges if e.geometry.objectType == adsk.core.Line3D.classType()
+        e
+        for e in face.edges
+        if e.geometry is not None
+        and e.geometry.objectType == adsk.core.Line3D.classType()
     ]
 
 
 def prepare(occ):
     body = body_for(occ)
     edges = [
-        e for e in body.edges if e.geometry.objectType == adsk.core.Line3D.classType()
+        e
+        for e in body.edges
+        if e.geometry is not None
+        and e.geometry.objectType == adsk.core.Line3D.classType()
     ]
     if not edges:
         raise JobValidationError("Tube requires straight longitudinal edges.")
     longitudinal = direction(max(edges, key=lambda e: e.length))
     planes = [
-        f for f in body.faces if f.geometry.objectType == adsk.core.Plane.classType()
+        f
+        for f in body.faces
+        if f.geometry is not None
+        and f.geometry.objectType == adsk.core.Plane.classType()
     ]
     sides = [f for f in planes if abs(f.geometry.normal.dotProduct(longitudinal)) < TOL]
     if not sides:
@@ -76,6 +85,10 @@ def prepare(occ):
     groups = {0: [], 2: []}
     for face in body.faces:
         shape = face.geometry
+        if shape is None:
+            raise JobValidationError(
+                "Model has unreadable faces. Repair or re-export the STEP solid before CAM."
+            )
         if shape.objectType == adsk.core.Plane.classType():
             n = shape.normal
             components = [abs(n.x), abs(n.y), abs(n.z)]

@@ -37,7 +37,10 @@ def face_normal(face):
 def orient(occurrence):
     body = body_for(occurrence)
     candidates = [
-        f for f in body.faces if f.geometry.objectType == adsk.core.Plane.classType()
+        f
+        for f in body.faces
+        if f.geometry is not None
+        and f.geometry.objectType == adsk.core.Plane.classType()
     ]
     if not candidates:
         raise JobValidationError(
@@ -75,6 +78,10 @@ def validate(occurrence, nominal, actual):
     has_pockets = False
     for face in body.faces:
         geometry = face.geometry
+        if geometry is None:
+            raise JobValidationError(
+                "Model has unreadable faces. Repair or re-export the STEP solid before CAM."
+            )
         if geometry.objectType == adsk.core.Plane.classType():
             n = face_normal(face)
             if abs(n.z) > 0.99999:
