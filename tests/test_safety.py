@@ -18,6 +18,22 @@ tools = module("template_tools", "workflows/templateTools.py")
 
 
 class SafetyTests(unittest.TestCase):
+    def test_cam_positions_must_match_approved_geometry(self):
+        approved = [(41.27, 1.27, 0, 55.56, 25.72, 0.3175)]
+        s.validate_cam_model_bounds(
+            approved, [(41.27001, 1.27, 0, 55.56, 25.72, 0.3175)]
+        )
+        for actual in (
+            [(13.18, -12.22, -6.67, 27.46, 12.22, -6.35)],
+            [],
+            approved * 2,
+            [(float("nan"), 1.27, 0, 55.56, 25.72, 0.3175)],
+        ):
+            with self.subTest(actual=actual), self.assertRaisesRegex(
+                ValueError, "Arrange again"
+            ):
+                s.validate_cam_model_bounds(approved, actual)
+
     def test_bad_dimensions(self):
         for value in (0, -1, float("nan"), float("inf"), None, True):
             with self.subTest(value=value), self.assertRaises(ValueError):

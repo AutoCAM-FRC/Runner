@@ -1,4 +1,5 @@
-from ..lib.job_safety import JobValidationError
+from ..lib.job_safety import JobValidationError, validate_cam_model_bounds
+from .CamGeometry import bounds_signature
 import adsk.core, adsk.fusion, adsk.cam, traceback
 from enum import Enum
 import math
@@ -127,8 +128,6 @@ def handleTube(template_filename: str, orientation: str = None):
     products = doc.products
     design = adsk.fusion.Design.cast(products.itemByProductType("DesignProductType"))
     camWS = ui.workspaces.itemById("CAMEnvironment")
-    camWS.activate()
-    cam = adsk.cam.CAM.cast(products.itemByProductType("CAMProductType"))
 
     root = design.rootComponent
     if root.occurrences.count < 1:
@@ -169,6 +168,9 @@ def handleTube(template_filename: str, orientation: str = None):
     validate_template_tool_reach(
         template_path, (max(thickness for _, thickness in walls) + 0.125) / 2.54
     )
+    expected_bounds = [bounds_signature(occ)]
+    camWS.activate()
+    cam = adsk.cam.CAM.cast(products.itemByProductType("CAMProductType"))
     ordered_faces = [face for face, thickness in walls]
     wall_depths = {face.entityToken: thickness for face, thickness in walls}
 
@@ -211,7 +213,10 @@ def handleTube(template_filename: str, orientation: str = None):
         setup.parameters.itemByName("wcs_orientation_axisX").value.value = [axis_x_edge]
         setup.parameters.itemByName("wcs_orientation_axisY").value.value = [axis_y_edge]
 
-        setup.parameters.itemByName("job_model").value.value = [body]
+        setup.parameters.itemByName("job_model").value.value = [occ]
+        validate_cam_model_bounds(
+            expected_bounds, [bounds_signature(model) for model in setup.models]
+        )
         outward = {
             "Top": adsk.core.Vector3D.create(0, 0, 1),
             "Right": adsk.core.Vector3D.create(1, 0, 0),

@@ -165,3 +165,25 @@ def pack_rectangles(rectangles, length, width, spacing=0.26, frame=0.5):
         "oversized": oversized,
         "mode": "conservative-bounding-box",
     }
+
+
+def validate_cam_model_bounds(expected, actual, tolerance_cm=0.002):
+    """Reject a stale CAM model before generating any toolpath (coordinates in cm)."""
+    remaining = list(actual)
+    for bounds in expected:
+        for index, candidate in enumerate(remaining):
+            if len(bounds) == len(candidate) == 6 and all(
+                math.isfinite(a) and math.isfinite(b) and abs(a - b) <= tolerance_cm
+                for a, b in zip(bounds, candidate)
+            ):
+                remaining.pop(index)
+                break
+        else:
+            raise JobValidationError(
+                "Fusion CAM model positions differ from the approved geometry. "
+                "Arrange again; if this repeats, restart Fusion and use a manual setup."
+            )
+    if remaining or not expected:
+        raise JobValidationError(
+            "Fusion CAM model contains missing or extra parts. Arrange again."
+        )

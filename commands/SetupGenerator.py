@@ -5,7 +5,8 @@ import adsk.cam
 import os
 from typing import Optional
 from .PlateGeometry import validate
-from ..lib.job_safety import JobValidationError, positive
+from ..lib.job_safety import JobValidationError, positive, validate_cam_model_bounds
+from .CamGeometry import bounds_signature
 
 
 def SetupGenerator(
@@ -28,7 +29,7 @@ def SetupGenerator(
     occurances = []
     for occ in comp.allOccurrences:
         validate(occ, depth, truedepth)
-        occurances.append(occ.bRepBodies.item(0))
+        occurances.append(occ)
     if not occurances:
         raise JobValidationError("No valid plate bodies were imported.")
     app.log(str(len(occurances)) + " parts to setup")
@@ -60,6 +61,7 @@ def SetupGenerator(
         stock_body = comp.bRepBodies.add(solid)
     stock_body.name = "AutoCAM stock - verify actual sheet dimensions"
     stock_body.isLightBulbOn = False
+    expected_bounds = [bounds_signature(occ) for occ in occurances]
     camWS.activate()
     cam = adsk.cam.CAM.cast(
         app.activeDocument.products.itemByProductType("CAMProductType")
@@ -70,6 +72,9 @@ def SetupGenerator(
     setupInput.stockSolids = [stock_body]
     setup = cam.setups.add(setupInput)
     setup.parameters.itemByName("job_model").value.value = occurances
+    validate_cam_model_bounds(
+        expected_bounds, [bounds_signature(model) for model in setup.models]
+    )
     setup.parameters.itemByName("wcs_orientation_mode").expression = "'axesXY'"
     setup.parameters.itemByName("wcs_orientation_axisX").value.value = [
         comp.yConstructionAxis

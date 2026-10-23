@@ -53,6 +53,13 @@ def job_document():
     doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
     try:
         doc.activate()
+        # Imported geometry and placements belong to this disposable job. In
+        # parametric documents Fusion can build its CAM model from pre-move
+        # occurrence positions even after capturing a position snapshot.
+        design = adsk.fusion.Design.cast(
+            doc.products.itemByProductType("DesignProductType")
+        )
+        design.designType = adsk.fusion.DesignTypes.DirectDesignType
         yield doc
     finally:
         # Only documents created by this job are disposable.
