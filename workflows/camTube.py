@@ -3,7 +3,7 @@ import os
 import shutil
 import adsk.core
 import adsk.fusion
-from ..config import BASE_URL, INITIAL_PATH, TOOLS_PATH, FINAL_PATH
+from ..config import INITIAL_PATH, TOOLS_PATH, FINAL_PATH
 from ..commands.MultiImport import importFiles
 from ..commands.PlateGeometry import body_for
 from ..commands.HandleTube import handleTube
@@ -73,7 +73,7 @@ def start(data, session):
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(
-                    BASE_URL + "/api/jobs/complete",
+                    session.base_url + "/api/jobs/complete",
                     files={
                         "data": (
                             None,

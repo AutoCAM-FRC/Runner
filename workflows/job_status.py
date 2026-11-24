@@ -1,11 +1,10 @@
 import json
-from ..config import BASE_URL
 
 
 def send_job_error(session, error_message):
     message = str(error_message).strip() or "Unknown job failure"
     response = session.post(
-        BASE_URL + "/api/jobs/complete",
+        session.base_url + "/api/jobs/complete",
         files={
             "data": (
                 None,

@@ -367,41 +367,68 @@ class ExportTests(unittest.TestCase):
 
 
 class PollingTests(unittest.TestCase):
-    def test_stopping_runner_interrupts_poll_delay(self):
+    @staticmethod
+    def _load_polling(fire=lambda: None):
+        """Exercise the production polling functions without loading Fusion's GUI modules."""
         import ast
         import queue
         import threading
         import time
+        import traceback
         import types
+        import typing
 
-        # Exercise the production function without loading Fusion's GUI modules.
         tree = ast.parse((ROOT / "test.py").read_text())
-        function = next(
+        functions = [
             n
             for n in tree.body
-            if isinstance(n, ast.FunctionDef) and n.name == "handleServer"
-        )
-        calls = []
+            if isinstance(n, ast.FunctionDef) and n.name in ("handleServer", "_poll_server")
+        ]
         namespace = {
             "threading": threading,
             "time": time,
+            "traceback": traceback,
+            "List": typing.List,
+            "Optional": typing.Optional,
+            "requests": types.SimpleNamespace(Session=object),
             "_job_processing": threading.Event(),
             "_job_queue": queue.Queue(),
-            "session": types.SimpleNamespace(
-                post=lambda *a, **k: (
-                    calls.append(1) or types.SimpleNamespace(status_code=204)
-                )
-            ),
-            "BASE_URL": "https://example.invalid",
             "_queue_log": lambda _: None,
+            "_fire_job_queue_event": fire,
         }
         exec(
-            compile(ast.Module(body=[function], type_ignores=[]), "test.py", "exec"),
+            compile(ast.Module(body=functions, type_ignores=[]), "test.py", "exec"),
             namespace,
         )
+        return namespace
+
+    @staticmethod
+    def _server(name, calls, response):
+        import types
+
+        def post(url, **_):
+            calls.append(name)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        return types.SimpleNamespace(
+            server_name=name, base_url="https://" + name + ".invalid", post=post
+        )
+
+    def test_stopping_runner_interrupts_poll_delay(self):
+        import threading
+        import time
+        import types
+
+        namespace = self._load_polling()
+        calls = []
+        idle = types.SimpleNamespace(status_code=204)
         stopped = threading.Event()
         worker = threading.Thread(
-            target=namespace["handleServer"], args=("", stopped), daemon=True
+            target=namespace["handleServer"],
+            args=("", stopped, [self._server("only", calls, idle)]),
+            daemon=True,
         )
         worker.start()
         time.sleep(0.03)
@@ -412,6 +439,40 @@ class PollingTests(unittest.TestCase):
             "Stopping must interrupt the polling delay before runner state is reset",
         )
         self.assertEqual(calls, [], "A stopped runner must not claim another job")
+
+    def test_servers_are_polled_in_priority_order_and_a_down_server_is_skipped(self):
+        import threading
+        import types
+        from unittest import mock
+
+        queued = threading.Event()
+        namespace = self._load_polling(fire=queued.set)
+        calls = []
+        job = {"id": 7, "kind": "plate:cam", "payload": {}}
+        response = types.SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: dict(job)
+        )
+        servers = [
+            self._server("down", calls, ConnectionError("unreachable")),
+            self._server("mit", calls, types.SimpleNamespace(status_code=204)),
+            self._server("robotics", calls, response),
+        ]
+        stopped = threading.Event()
+        real_wait = stopped.wait
+        # Skip the 5 s poll delay so the cycle runs immediately.
+        with mock.patch.object(stopped, "wait", lambda t=None: real_wait(0) if t == 5 else real_wait(t)):
+            worker = threading.Thread(
+                target=namespace["handleServer"], args=("", stopped, servers), daemon=True
+            )
+            worker.start()
+            self.assertTrue(queued.wait(2), "A job from the reachable server must be queued")
+            stopped.set()
+            worker.join(timeout=2)
+
+        self.assertEqual(calls[:3], ["down", "mit", "robotics"])
+        queued_job, queued_session = namespace["_job_queue"].get_nowait()
+        self.assertEqual(queued_job["id"], 7)
+        self.assertIs(queued_session, servers[2], "The job must keep the server it came from")
 
 
 if __name__ == "__main__":

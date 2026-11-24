@@ -3,7 +3,6 @@ from collections import Counter
 import adsk.core
 from ..commands.AutoArrange import AutoArrange
 from ..commands.ScreenshotEnvelope import screenshotEnvelope
-from ..config import BASE_URL
 from .safety import job_document, plate_inputs, import_plate
 from .job_status import ensure_completion_response, send_job_error
 from ..lib.job_safety import fingerprint
@@ -28,7 +27,7 @@ def start(data, session):
 
             if arranged.excess or arranged.oversized:
                 response = session.post(
-                    BASE_URL + "/api/jobs/complete",
+                    session.base_url + "/api/jobs/complete",
                     files={
                         "data": (
                             None,
@@ -60,7 +59,7 @@ def start(data, session):
                 )
                 with open(image, "rb") as stream:
                     response = session.post(
-                        BASE_URL + "/api/jobs/complete",
+                        session.base_url + "/api/jobs/complete",
                         files={
                             "data": (
                                 None,

@@ -6,7 +6,7 @@ import pathlib
 import tempfile
 import adsk.core
 import adsk.fusion
-from ..config import BASE_URL, INITIAL_PATH, TOOLS_PATH
+from ..config import INITIAL_PATH, TOOLS_PATH
 import requests
 from ..lib.job_safety import JobValidationError, assignments, stock
 from ..commands.MultiImport import importFiles
@@ -14,7 +14,7 @@ from ..commands.PlateGeometry import orient, validate
 
 
 def get_json(session, endpoint):
-    response = session.get(BASE_URL + endpoint, timeout=30)
+    response = session.get(session.base_url + endpoint, timeout=30)
     response.raise_for_status()
     result = response.json()
     if not isinstance(result, dict):

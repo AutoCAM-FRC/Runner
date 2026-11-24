@@ -4,7 +4,7 @@ import shutil
 import adsk.core
 import adsk.cam
 import adsk.fusion
-from ..config import BASE_URL, FINAL_PATH, TOOLS_PATH
+from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.NewNCProgram import export
@@ -110,7 +110,7 @@ def start(data, session):
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(
-                    BASE_URL + "/api/jobs/complete",
+                    session.base_url + "/api/jobs/complete",
                     files={
                         "data": (
                             None,
