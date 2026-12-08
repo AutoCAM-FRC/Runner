@@ -65,7 +65,11 @@ def _material_aliases(material_name: str) -> list[str]:
     if not name:
         return aliases
 
-    if any(
+    grade = _aluminum_grade(name)
+    if grade and grade != "6061":
+        # Other grades cut differently; only their own presets qualify.
+        aliases.append(grade)
+    elif any(
         re.search(r"\b" + token + r"\b", name)
         for token in ("al", "alu", "alum", "6061", "aluminum", "aluminium")
     ):
@@ -90,7 +94,20 @@ def _material_aliases(material_name: str) -> list[str]:
     return out
 
 
+ALUMINUM_GRADES = ("5052", "6061", "7075")
+
+
+def _aluminum_grade(text):
+    """The aluminum grade a name or preset mentions, or None."""
+    match = re.search(r"(?<!\d)(" + "|".join(ALUMINUM_GRADES) + r")(?!\d)", text or "")
+    return match.group(1) if match else None
+
+
 def _matches_material(text, aliases):
+    # A preset or tool named for another aluminum grade never matches.
+    grade = _aluminum_grade(text)
+    if grade and grade not in aliases:
+        return False
     return any(
         re.search(
             (
@@ -116,14 +133,18 @@ def _choose_preset(tool: dict, material_name: Optional[str]) -> Optional[dict]:
             if _matches_material(preset_name, aliases):
                 return preset
 
-    # Material-specific tools may have Fusion's single generic-named preset.
-    # Its tool description must explicitly identify the requested material.
-    description = str(tool.get("description") or "").lower()
-    if (
+    only_default = (
         len(presets) == 1
         and str(presets[0].get("name") or "").strip().lower() == "default preset"
-        and _matches_material(description, aliases)
-    ):
+    )
+    # A drill preset is only spindle speed and plunge feed, and libraries are
+    # already chosen per material and machine, so a lone default is accepted.
+    if only_default and _is_drill_tool(tool):
+        return presets[0]
+    # Other tools may have Fusion's single generic-named preset only when the
+    # tool description explicitly identifies the requested material.
+    description = str(tool.get("description") or "").lower()
+    if only_default and _matches_material(description, aliases):
         return presets[0]
     raise ValueError(
         f"Tool {tool.get('description') or tool.get('guid')!r} has no approved cutting preset for material {material_name!r}. Name the material preset explicitly in the library."

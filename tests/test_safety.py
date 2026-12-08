@@ -132,6 +132,41 @@ class SafetyTests(unittest.TestCase):
             tools._choose_preset(tool, "Polycarbonate")
         self.assertEqual(tools._choose_preset(tool, "AL 6061")["name"], "Aluminum 6061")
 
+    def test_drill_with_only_a_default_preset_is_accepted(self):
+        drill = {"description": "Drill #29 (0.136\")", "type": "drill",
+                 "start-values": {"presets": [{"name": "Default preset", "n": 8000}]}}
+        self.assertEqual(tools._choose_preset(drill, "Polycarb")["n"], 8000)
+        self.assertEqual(tools._choose_preset(drill, "AL 7075")["n"], 8000)
+
+    def test_end_mill_default_preset_still_needs_the_material(self):
+        mill = {"description": "Plastic 4mm End Mill", "type": "flat end mill",
+                "start-values": {"presets": [{"name": "Default preset"}]}}
+        with self.assertRaises(ValueError):
+            tools._choose_preset(mill, "Polycarb")
+
+    def test_drill_with_other_named_presets_is_not_a_free_pass(self):
+        drill = {"description": "Drill #7", "type": "drill",
+                 "start-values": {"presets": [{"name": "Default preset"}, {"name": "Aluminum - Drilling"}]}}
+        with self.assertRaises(ValueError):
+            tools._choose_preset(drill, "Polycarb")
+
+    def test_aluminum_grades_do_not_share_presets(self):
+        def mill(preset, description="End Mill (0.125\")"):
+            return {"description": description, "type": "flat end mill",
+                    "start-values": {"presets": [{"name": preset}]}}
+        self.assertEqual(tools._choose_preset(mill("AL 5052"), "AL 5052")["name"], "AL 5052")
+        self.assertEqual(tools._choose_preset(mill("Aluminum 7075"), "AL 7075")["name"], "Aluminum 7075")
+        for preset, material in (("Aluminum 6061", "AL 5052"), ("Aluminum", "AL 7075"),
+                                 ("AL 5052", "AL 6061"), ("Aluminum 7075", "AL 6061"),
+                                 ("AL 7075", "AL 5052")):
+            with self.subTest(preset=preset, material=material), self.assertRaises(ValueError):
+                tools._choose_preset(mill(preset), material)
+        # The existing 6061 libraries keep working.
+        self.assertEqual(tools._choose_preset(mill("Default preset", "Aluminum Onsrud End Mill"), "AL 6061")["name"],
+                         "Default preset")
+        with self.assertRaises(ValueError):
+            tools._choose_preset(mill("Default preset", "Aluminum Onsrud End Mill"), "AL 5052")
+
 
 class TemplateTests(unittest.TestCase):
     def test_template_tool_reach_in_inches_and_millimeters(self):
