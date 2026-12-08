@@ -1,10 +1,10 @@
 import copy
 import json
 import os
+import math
 import re
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Iterable, Optional, Tuple
-
 
 _TEMPLATE_NS = "http://www.hsmworks.com/namespace/hsmworks/document/template"
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d+|\d+|\.\d+)(?:[eE][-+]?\d+)?")
@@ -65,8 +65,12 @@ def _material_aliases(material_name: str) -> list[str]:
     if not name:
         return aliases
 
-    if any(
-        token in name
+    grade = _aluminum_grade(name)
+    if grade and grade != "6061":
+        # Other grades cut differently; only their own presets qualify.
+        aliases.append(grade)
+    elif any(
+        re.search(r"\b" + token + r"\b", name)
         for token in ("al", "alu", "alum", "6061", "aluminum", "aluminium")
     ):
         aliases.extend(["aluminium", "aluminum", "alum", "alu", "6061"])
@@ -90,44 +94,114 @@ def _material_aliases(material_name: str) -> list[str]:
     return out
 
 
+ALUMINUM_GRADES = ("5052", "6061", "7075")
+
+
+def _aluminum_grade(text):
+    """The aluminum grade a name or preset mentions, or None."""
+    match = re.search(r"(?<!\d)(" + "|".join(ALUMINUM_GRADES) + r")(?!\d)", text or "")
+    return match.group(1) if match else None
+
+
+def _matches_material(text, aliases):
+    # A preset or tool named for another aluminum grade never matches.
+    grade = _aluminum_grade(text)
+    if grade and grade not in aliases:
+        return False
+    return any(
+        re.search(
+            (
+                (r"(?<!\d)" + re.escape(alias) + r"(?!\d)")
+                if alias.isdigit()
+                else (r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])")
+            ),
+            text,
+        )
+        for alias in aliases
+    )
+
+
 def _choose_preset(tool: dict, material_name: Optional[str]) -> Optional[dict]:
     presets = tool.get("start-values", {}).get("presets", [])
     if not isinstance(presets, list) or not presets:
-        return None
+        raise ValueError(f"Tool has no approved cutting presets for {material_name!r}.")
 
     aliases = _material_aliases(material_name or "")
     if aliases:
         for preset in presets:
             preset_name = str(preset.get("name") or "").lower()
-            if any(alias in preset_name for alias in aliases):
+            if _matches_material(preset_name, aliases):
                 return preset
 
-    for preset in presets:
-        preset_name = str(preset.get("name") or "").strip().lower()
-        if preset_name == "default preset":
-            return preset
-
-    return presets[0]
+    only_default = (
+        len(presets) == 1
+        and str(presets[0].get("name") or "").strip().lower() == "default preset"
+    )
+    # A drill preset is only spindle speed and plunge feed, and libraries are
+    # already chosen per material and machine, so a lone default is accepted.
+    if only_default and _is_drill_tool(tool):
+        return presets[0]
+    # Other tools may have Fusion's single generic-named preset only when the
+    # tool description explicitly identifies the requested material.
+    description = str(tool.get("description") or "").lower()
+    if only_default and _matches_material(description, aliases):
+        return presets[0]
+    raise ValueError(
+        f"Tool {tool.get('description') or tool.get('guid')!r} has no approved cutting preset for material {material_name!r}. Name the material preset explicitly in the library."
+    )
 
 
 def _tool_type_lower(tool: dict) -> str:
     return str(tool.get("type") or "").lower()
 
 
+def _tool_units(tool):
+    unit = str(tool.get("unit") or "").lower()
+    if unit in ("inches", "inch", "in"):
+        return "in", 1.0
+    if unit in ("millimeters", "millimeter", "millimetres", "millimetre", "mm"):
+        return "mm", 25.4
+    raise ValueError(f"Unsupported tool unit {unit!r}")
+
+
 def _tool_diameter(tool: dict) -> Optional[float]:
-    geometry = tool.get("geometry")
-    if isinstance(geometry, dict):
-        diameter = _parse_number(geometry.get("DC"))
-        if diameter is not None:
-            return diameter
+    diameter = _parse_number(tool.get("geometry", {}).get("DC"))
+    if diameter is None or not math.isfinite(diameter) or diameter <= 0:
+        raise ValueError("Selected tool has no valid cutting diameter.")
+    return diameter / _tool_units(tool)[1]
 
-    expressions = tool.get("expressions")
-    if isinstance(expressions, dict):
-        diameter = _parse_number(expressions.get("tool_diameter"))
-        if diameter is not None:
-            return diameter
 
-    return None
+def validate_template_tool_reach(template_path: str, required_depth_inches: float):
+    """Check cutters actually assigned by the template, including normalized units.
+
+    A valid Fusion toolpath does not prove that the listed flute reaches the cut.
+    This conservative gate cannot validate holder clearance or installed stickout.
+    """
+    if not math.isfinite(required_depth_inches) or required_depth_inches <= 0:
+        raise ValueError("Required cutting depth must be positive and finite.")
+    root = ET.parse(template_path).getroot()
+    for operation in root.findall(f".//{_q('template')}"):
+        if operation.get("description") == "Suppress":
+            continue
+        tool = operation.find(_q("tool"))
+        if tool is None:
+            raise ValueError(
+                "CAM operation has no tool. Choose a complete tool library."
+            )
+        body = tool.find(_q("body"))
+        flute = _parse_number(body.get("flute-length")) if body is not None else None
+        if flute is None or not math.isfinite(flute) or flute <= 0:
+            raise ValueError(
+                "Selected cutting tool needs a valid flute length. Correct the tool library before CAM."
+            )
+        flute_inches = flute / _tool_units({"unit": tool.get("unit")})[1]
+        if flute_inches + 1e-6 < required_depth_inches:
+            raise ValueError(
+                f"Tool for {operation.get('description', 'cutting operation')!r} has flute length "
+                f"{flute_inches:.4f} in, shorter than the required cut depth "
+                f"{required_depth_inches:.4f} in. Select a cutter with sufficient cutting length "
+                "or use a reviewed manual setup. Verify holder clearance and actual stickout in Fusion."
+            )
 
 
 def _tool_matches_keyword(tool: dict, keywords: Iterable[str]) -> bool:
@@ -189,17 +263,17 @@ def _replace_template(
         root.insert(index, clone)
 
 
-def _set_rest_machining(template_elem: ET.Element) -> None:
+def _set_rest_machining(template_elem: ET.Element, enabled=False) -> None:
     for parameter in template_elem.findall(_q("parameter")):
         if parameter.get("name") == "useRestMachining":
-            parameter.set("expression", "true")
+            parameter.set("expression", "true" if enabled else "false")
 
 
 def _unit_suffix_from_tool(tool_elem: Optional[ET.Element]) -> str:
     if tool_elem is None:
         return "in"
     unit = (tool_elem.get("unit") or "").strip().lower()
-    if "mm" in unit:
+    if "mm" in unit or "millim" in unit:
         return "mm"
     if "inch" in unit:
         return "in"
@@ -218,8 +292,9 @@ def _set_drill_diameter_range(template_elem: ET.Element, diameter: float) -> Non
         return
     tool_elem = template_elem.find(_q("tool"))
     suffix = _unit_suffix_from_tool(tool_elem)
-    min_value = diameter - 0.003
-    max_value = diameter + 0.003
+    factor = 25.4 if suffix == "mm" else 1
+    min_value = (diameter - 0.003) * factor
+    max_value = (diameter + 0.003) * factor
     min_expr = _format_diameter_expression(min_value, suffix)
     max_expr = _format_diameter_expression(max_value, suffix)
     for parameter in template_elem.findall(_q("parameter")):
@@ -264,7 +339,8 @@ def _index_tools(
     # Filter tools by GUID if filter_guids is provided
     if filter_guids is not None:
         tools = [
-            tool for tool in tools
+            tool
+            for tool in tools
             if isinstance(tool, dict) and tool.get("guid") in filter_guids
         ]
 
@@ -365,6 +441,60 @@ def _apply_tool_to_elem(
     material_name: Optional[str],
 ) -> None:
     preset = _choose_preset(tool, material_name)
+    suffix, _ = _tool_units(tool)
+
+    def set_operation(name, expression):
+        node = next(
+            (
+                p
+                for p in template_elem.findall(_q("parameter"))
+                if p.get("name") == name
+            ),
+            None,
+        )
+        if node is None:
+            node = ET.SubElement(template_elem, _q("parameter"), {"name": name})
+        node.set("expression", str(expression))
+
+    if template_elem.get("strategy") in ("pocket2d", "pocket_new"):
+        # These are final pocket/through-hole passes; there is no finishing pass
+        # later in the template to remove a leftover wall or floor allowance.
+        set_operation("useStockToLeave", "false")
+        set_operation("stockToLeave", "0 mm")
+        set_operation("verticalStockToLeave", "0 mm")
+    # A template's operation values override the embedded tool preset in Fusion.
+    # Update both so old template feeds cannot survive selecting a different tool.
+    spindle = _parse_number(preset.get("n"))
+    plunge = _parse_number(preset.get("v_f_plunge"))
+    cutting = _parse_number(preset.get("v_f"))
+    if (
+        not spindle
+        or spindle <= 0
+        or not plunge
+        or plunge <= 0
+        or (not _is_drill_tool(tool) and (not cutting or cutting <= 0))
+    ):
+        raise ValueError(
+            "Selected material preset needs positive spindle, plunge and cutting feeds."
+        )
+    set_operation("tool_spindleSpeed", f"{spindle} rpm")
+    set_operation("tool_rampSpindleSpeed", f"{preset.get('n_ramp') or spindle} rpm")
+    for name, key, fallback in [
+        ("tool_feedCutting", "v_f", cutting or plunge),
+        ("tool_feedEntry", "v_f_leadIn", cutting or plunge),
+        ("tool_feedExit", "v_f_leadOut", cutting or plunge),
+        ("tool_feedTransition", "v_f_transition", cutting or plunge),
+        ("tool_feedPlunge", "v_f_plunge", plunge),
+        ("tool_feedRamp", "v_f_ramp", plunge),
+    ]:
+        value = _parse_number(preset.get(key)) or fallback
+        set_operation(name, f"{value} {suffix}/min")
+    for name, key in [("tool_stepdown", "stepdown"), ("tool_stepover", "stepover")]:
+        value = _parse_number(preset.get(key))
+        if value is not None:
+            if value <= 0:
+                raise ValueError("Tool stepdown and stepover must be positive.")
+            set_operation(name, f"{value} {suffix}")
 
     tool_guid = tool.get("guid")
     if tool_guid:
@@ -642,8 +772,19 @@ def patch_cam_template_with_tool_libraries(
     largest_endmill = _find_largest_endmill(indexes)
 
     drill_template = _find_template(root, strategy="drill")
+    for candidate in list(root):
+        if candidate.get("strategy") == "drill" and (
+            candidate is not drill_template or not drill_candidates
+        ):
+            root.remove(candidate)
+    if not drill_candidates:
+        drill_template = None
     pocket_template = _find_template(root, strategy="pocket_new")
     suppress_template = _find_template(root, description="Suppress")
+    # This helper operation must not contribute stock history or be posted.
+    if suppress_template is not None:
+        root.remove(suppress_template)
+        suppress_template = None
     contour_templates = [
         template_elem
         for template_elem in root.findall(f".//{_q('template')}")
@@ -655,9 +796,9 @@ def patch_cam_template_with_tool_libraries(
         if template_elem is not suppress_template
     ]
 
-    if drill_template and drill_candidates:
+    if drill_template is not None and drill_candidates:
         sorted_drills = sorted(
-            drill_candidates, key=lambda entry: (entry[2] or 0.0), reverse=True
+            drill_candidates, key=lambda entry: entry[2] or 0.0, reverse=True
         )
         clones: list[ET.Element] = []
         for tool, idx, diameter in sorted_drills:
@@ -679,10 +820,15 @@ def patch_cam_template_with_tool_libraries(
             _replace_template(root, drill_template, clones)
             replaced += len(clones)
 
-    if pocket_template and endmill_candidates:
-        sorted_endmills = sorted(
-            endmill_candidates, key=lambda entry: (entry[2] or 0.0), reverse=True
-        )
+    if pocket_template is not None and endmill_candidates:
+        # One smallest cutter covers the holes and pockets. When the plate has
+        # drill operations they run first, and the pocket machines only the rest
+        # material: holes too small for the end mill's ramp are left to the
+        # drills, and any hole no drill cut is still reported as unreachable.
+        drills_first = drill_template is not None
+        sorted_endmills = [
+            min(endmill_candidates, key=lambda entry: entry[2] or float("inf"))
+        ]
         clones: list[ET.Element] = []
         for index, (tool, idx, _) in enumerate(sorted_endmills):
             clone = _clone_template(pocket_template)
@@ -696,7 +842,7 @@ def patch_cam_template_with_tool_libraries(
                 tool_library_version=idx.get("version"),
                 material_name=material_name,
             )
-            _set_rest_machining(clone)
+            _set_rest_machining(clone, enabled=drills_first)
             clone.set("description", f"Pocket {index + 1} ({_tool_display_name(tool)})")
             clones.append(clone)
             handled_templates.add(id(clone))
@@ -742,7 +888,14 @@ def patch_cam_template_with_tool_libraries(
             continue
 
         signature = _required_tool_signature(tool_elem)
-        match = _find_matching_tool(signature, indexes)
+        if template_elem.get("strategy") == "pocket2d" and endmill_candidates:
+            selected = min(
+                endmill_candidates, key=lambda entry: entry[2] or float("inf")
+            )
+            match = (selected[0], selected[1])
+            _set_rest_machining(template_elem)
+        else:
+            match = _find_matching_tool(signature, indexes)
         if not match:
             missing.append(signature)
             continue
@@ -758,6 +911,10 @@ def patch_cam_template_with_tool_libraries(
         handled_templates.add(id(template_elem))
         replaced += 1
 
+    if missing:
+        raise ValueError(
+            f"Required tools are missing from selected libraries: {missing}"
+        )
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     tree.write(output_path, encoding="utf-8", xml_declaration=True)
     return {

@@ -1,74 +1,81 @@
-# Author- Zachariah Sharma
-# Description-
-import adsk.core, adsk.fusion, adsk.cam, traceback
+"""Bound generation time and reject invalid operations instead of hiding failures."""
+
 import time
+import adsk.core
+import adsk.cam
+from ..lib.job_safety import JobValidationError
 
 
-def waitForGeneration(setup, waitforcontour=False):
-    app = adsk.core.Application.get()
-    while True:
-        if waitforcontour:
-            generating = [
-                (op.name, op.isGenerating) for op in setup.operations if op.isGenerating
-            ]
-        else:
-            generating = [
-                (op.name, op.isGenerating)
-                for op in setup.operations
-                if op.isGenerating and "Drill" in op.name
-            ]
-        if not generating:
-            break
+def waitForGeneration(setup, waitforcontour=False, timeout=300):
+    deadline = time.monotonic() + timeout
+    while any(op.isGenerating for op in setup.operations):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "Toolpath generation exceeded five minutes. Review the job in Fusion."
+            )
         adsk.doEvents()
-        app.activeViewport.refresh()
         time.sleep(0.1)
-        # app.log(
-        #     "waiting for generation...["
-        #     + str([op for op in generating])
-        #     + "] length:"
-        #     + str(len(generating))
-        # )
 
 
-def DeleteToolpaths():
-    ui = None
-    app = adsk.core.Application.get()
-    ui = app.userInterface
-    design = app.activeProduct
+def _optional_and_empty(op, has_pockets):
+    """Operations that may be dropped: the helper, drills with no matching
+    holes, and pockets on plates with no pockets. Any other failed operation
+    may be missing machining and must never disappear."""
+    if op.name == "Suppress":
+        return True
+    warning = str(op.warning or "").lower()
+    if op.strategy == "drill" and not op.error and "no holes to drill" in warning:
+        return True
+    return (not has_pockets and op.strategy in ("pocket_new", "pocket_clearing")
+            and "empty" in warning)
 
-    # Ensure we are in the CAM workspace
-    cam = adsk.cam.CAM.cast(design)
-    # Get all setups
-    pastCache = 0
-    allSetups = cam.setups
-    # Iterate through setups
-    for setup in allSetups:
-        # Get toolpaths in the setup
-        pastCache = 0
-        while True:
-            waitForGeneration(setup, waitforcontour=False)
-            toolpaths = setup.operations
-            if pastCache == len(toolpaths):
-                break
-            # Iterate through toolpaths
-            pastCache = len(toolpaths)
-            for toolpath in toolpaths:
-                # Check the machining time of the toolpath
-                if (
-                    "Empty" in str(toolpath.warning)
-                    or "empty" in str(toolpath.warning)
-                    or "No holes" in str(toolpath.warning)
+
+def DeleteToolpaths(*, has_pockets=True):
+    cam = adsk.cam.CAM.cast(
+        adsk.core.Application.get().activeDocument.products.itemByProductType(
+            "CAMProductType"
+        )
+    )
+    suppressed = 0
+    for setup in cam.setups:
+        waitForGeneration(setup, True)
+        for op in list(setup.operations):
+            if _optional_and_empty(op, has_pockets):
+                op.isSuppressed = True
+                suppressed += 1
+    if suppressed:
+        # Pockets rest-machine after the drills; suppressing an empty drill
+        # leaves them out of date, so regenerate whatever is no longer valid.
+        cam.generateAllToolpaths(skipValid=True)
+    count = 0
+    for setup in cam.setups:
+        waitForGeneration(setup, True)
+        for op in list(setup.operations):
+            if op.isSuppressed:
+                continue
+            warning = str(op.warning or "")
+            error = str(op.error or "")
+            if (
+                not op.isToolpathValid
+                or not op.hasToolpath
+                or op.hasError
+                or warning
+                or error
+            ):
+                guidance = "Correct the reported geometry/tooling issue in Fusion and regenerate."
+                if op.strategy in ("pocket_new", "pocket2d", "pocket_clearing") and (
+                    "empty" in (error + warning).lower()
+                    or "too small" in (error + warning).lower()
                 ):
-                    toolpath.deleteMe()
-                elif "Drill" in toolpath.name and toolpath.isToolpathValid == False:
-                    toolpath.deleteMe()
-                elif "Drill" in toolpath.name:
-                    cam.generateToolpath(toolpath)
-        waitForGeneration(setup, waitforcontour=True)
-        toolpaths = setup.operations
-        for toolpath in toolpaths:
-            app.log(f"Toolpath: {toolpath.name}, Warning: {toolpath.warning}")
-            if "empty" in str(toolpath.warning).lower():
-                toolpath.deleteMe()
-        cam.generateAllToolpaths(True)
-        waitForGeneration(setup, waitforcontour=True)
+                    guidance = (
+                        "A pocket or hole may be too small for this cutter and its ramp entry. "
+                        "Select a smaller end mill or review the ramp settings and feature coverage in Fusion. "
+                        "Automatic CAM will not assume an empty operation is complete."
+                    )
+                state = f"(valid={op.isToolpathValid}, has toolpath={op.hasToolpath})"
+                raise JobValidationError(
+                    f"Toolpath {op.name!r} needs review: {error or warning or 'invalid toolpath ' + state} {guidance}"
+                )
+            count += 1
+    if not count:
+        raise JobValidationError("No valid cutting operations were generated.")

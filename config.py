@@ -3,9 +3,11 @@
 # modules (global variables).
 import os
 import re
+import sys
 
 _ADDIN_DIR = os.path.dirname(os.path.realpath(__file__))
 _ENV_PATH = os.path.join(_ADDIN_DIR, ".env")
+
 
 def _read_env_value(key: str) -> str:
     """Read a value from the .env file."""
@@ -29,10 +31,17 @@ def _read_env_value(key: str) -> str:
         pass
     return ""
 
+
 BASE_URL = _read_env_value("BASE_URL") or "http://localhost:3000"
 
-with open(os.path.join(os.path.dirname(__file__), ".overridepath")) as f:
-    OVERRIDE_PATH = f.read().strip()
+try:
+    with open(os.path.join(os.path.dirname(__file__), ".overridepath")) as f:
+        OVERRIDE_PATH = f.read().strip()
+except FileNotFoundError:
+    OVERRIDE_PATH = ""
+
+if OVERRIDE_PATH and OVERRIDE_PATH not in sys.path:
+    sys.path.append(OVERRIDE_PATH)
 
 TEMP_PATH = os.path.join(os.path.dirname(__file__), "temp")
 INITIAL_PATH = os.path.join(TEMP_PATH, "initial")

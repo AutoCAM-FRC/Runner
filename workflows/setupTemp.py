@@ -15,15 +15,7 @@ def setupTempDir():
 
 
 def downloadFiles(temp_dir, data, session):
+    from .safety import get_json, download
     for part in data["payload"]["assignments"]:
-        partsData = session.get(f"{BASE_URL}/api/parts/{part['part_id']}")
-        if partsData.status_code != 200:
-            app = adsk.core.Application.get()
-            app.log("Error fetching part data: " + str(partsData.json()))
-            continue
-        app = adsk.core.Application.get()
-        app.log(str(partsData.json()))
-        with open(
-            os.path.join(temp_dir, "initial", f"{part['part_id']}.step"), "wb"
-        ) as f:
-            f.write(requests.get(partsData.json()["file"]).content)
+        info = get_json(session, f"/api/parts/{int(part['part_id'])}")
+        download(info['file'], os.path.join(temp_dir, 'initial', f"{int(part['part_id'])}.step"), step=True)

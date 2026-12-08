@@ -1,704 +1,134 @@
-import adsk.core, adsk.fusion, adsk.cam, traceback
-
 import json
 import os
 import shutil
-import time
-
-import requests
-from typing import Optional
-
+import adsk.core
+import adsk.cam
+import adsk.fusion
+from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
-from ..commands.MultiImport import importFiles
-from ..commands.NewNCProgram import export
 from ..commands.DeleteToolpaths import DeleteToolpaths
-from ..commands.AutoArrange import AutoArrange
-from ..config import BASE_URL, FINAL_PATH, INITIAL_PATH, TEMP_PATH, TOOLS_PATH
-from .importPlate import clear_design_nuke
+from ..commands.NewNCProgram import export
+from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
+from ..lib.job_safety import JobValidationError, fingerprint
+from .safety import job_document, plate_inputs, import_plate, tooling
+from .templateTools import (
+    patch_cam_template_with_tool_libraries,
+    _tool_diameter,
+    _is_endmill_tool,
+    validate_template_tool_reach,
+)
 from .job_status import ensure_completion_response, send_job_error
-from .templateTools import patch_cam_template_with_tool_libraries
-
-
-def _read_time_value(value) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    for attr in ("value", "valueInSeconds", "seconds"):
-        try:
-            v = getattr(value, attr)
-        except Exception:
-            continue
-        try:
-            return float(v)
-        except Exception:
-            continue
-    return None
-
-
-def _operation_machining_time(operation) -> Optional[float]:
-    if getattr(operation, "isSuppressed", False):
-        return None
-    if hasattr(operation, "isToolpathValid") and not operation.isToolpathValid:
-        return None
-    for attr in ("machiningTime", "cycleTime", "toolpathTime"):
-        if not hasattr(operation, attr):
-            continue
-        try:
-            val = getattr(operation, attr)
-            if callable(val):
-                val = val()
-        except Exception:
-            continue
-        t = _read_time_value(val)
-        if t is not None:
-            return t
-    for attr in ("toolpathStatistics", "toolpathStatistic", "toolpathStats"):
-        if not hasattr(operation, attr):
-            continue
-        try:
-            stats = getattr(operation, attr)
-            if callable(stats):
-                stats = stats()
-        except Exception:
-            continue
-        if stats is None:
-            continue
-        for stat_attr in ("machiningTime", "cycleTime", "totalTime"):
-            if not hasattr(stats, stat_attr):
-                continue
-            t = _read_time_value(getattr(stats, stat_attr))
-            if t is not None:
-                return t
-    return None
-
-
-def _total_machining_time(cam: adsk.cam.CAM) -> Optional[float]:
-    total = 0.0
-    found = False
-    for setup in cam.setups:
-        for operation in setup.operations:
-            t = _operation_machining_time(operation)
-            if t is None:
-                continue
-            total += t
-            found = True
-    return total if found else None
-
-
-def _normalize_assignments(payload: dict) -> list[dict]:
-    def normalize_quantity(value) -> int:
-        if value is None:
-            return 1
-        if isinstance(value, dict):
-            for key in ("count", "qty", "quantity", "value", "n"):
-                if key in value:
-                    return normalize_quantity(value.get(key))
-            total = 0
-            for v in value.values():
-                try:
-                    total += int(v)
-                except Exception:
-                    pass
-            return total or 1
-        try:
-            return int(value)
-        except Exception:
-            return 1
-
-    assignments = payload.get("assignments")
-    if isinstance(assignments, list):
-        normalized = []
-        for assignment in assignments:
-            if not isinstance(assignment, dict):
-                continue
-            part_id = (
-                assignment.get("part_id")
-                or assignment.get("partId")
-                or assignment.get("name")
-            )
-            if part_id is None:
-                continue
-            normalized.append(
-                {
-                    "part_id": part_id,
-                    "quantity": normalize_quantity(assignment.get("quantity", 1)),
-                }
-            )
-        return normalized
-
-    parts = payload.get("parts")
-    if not isinstance(parts, list):
-        return []
-
-    normalized = []
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
-        part_id = part.get("part_id") or part.get("partId") or part.get("name")
-        if part_id is None:
-            continue
-        normalized.append(
-            {
-                "part_id": part_id,
-                "quantity": normalize_quantity(part.get("quantity", 1)),
-            }
-        )
-    return normalized
-
-
-def _get(payload: dict, *keys: str, default=None):
-    for key in keys:
-        if key in payload:
-            return payload[key]
-    return default
-
-
-def _download_tool_library_json(
-    session: requests.Session, tool_id: int, dest_dir: str
-) -> tuple[dict, str]:
-    os.makedirs(dest_dir, exist_ok=True)
-    resp = session.get(f"{BASE_URL}/api/tools/{tool_id}", timeout=30)
-    resp.raise_for_status()
-    info = resp.json()
-    if not isinstance(info, dict):
-        raise TypeError(f"Unexpected tool response: {type(info)}")
-
-    url = info.get("file")
-    if not url:
-        raise ValueError("Tool response missing 'file' signed URL")
-
-    out_path = os.path.join(dest_dir, f"{tool_id}.json")
-    if not os.path.exists(out_path):
-        content = requests.get(url, timeout=30).content
-        with open(out_path, "wb") as f:
-            f.write(content)
-
-    return info, out_path
-
-
-def _first_material_name(session: requests.Session, material_ids) -> Optional[str]:
-    if not isinstance(material_ids, list) or not material_ids:
-        return None
-    material_id = material_ids[0]
-    try:
-        material_id_int = int(material_id)
-    except Exception:
-        return None
-
-    resp = session.get(f"{BASE_URL}/api/materials", timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, list):
-        return None
-    for material in data:
-        if not isinstance(material, dict):
-            continue
-        try:
-            if int(material.get("id")) != material_id_int:
-                continue
-        except Exception:
-            continue
-        name = material.get("name")
-        return str(name) if name else None
-    return None
-
-
-def _machine_name(session: requests.Session, machine_id) -> Optional[str]:
-    if machine_id is None:
-        return None
-    try:
-        machine_id_int = int(machine_id)
-    except Exception:
-        return None
-
-    resp = session.get(f"{BASE_URL}/api/machines", timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, list):
-        return None
-    for machine in data:
-        if not isinstance(machine, dict):
-            continue
-        try:
-            if int(machine.get("id")) != machine_id_int:
-                continue
-        except Exception:
-            continue
-        name = machine.get("name")
-        return str(name) if name else None
-    return None
-
-
-def _download_machine_post_processor(
-    session: requests.Session, machine_id: int, dest_dir: str
-) -> tuple[dict, str]:
-    """Download machine post processor file from API and return machine info and file path."""
-    os.makedirs(dest_dir, exist_ok=True)
-    resp = session.get(f"{BASE_URL}/api/machines/{machine_id}", timeout=30)
-    resp.raise_for_status()
-    info = resp.json()
-    if not isinstance(info, dict):
-        raise TypeError(f"Unexpected machine response: {type(info)}")
-
-    url = info.get("file")
-    if not url:
-        raise ValueError("Machine response missing 'file' signed URL")
-
-    # Determine file extension from URL or default to .cps
-    file_ext = ".cps"
-    # if "." in url.split("?")[0]:
-    #     file_ext = "." + url.split("?")[0].split(".")[-1]
-
-    out_path = os.path.join(dest_dir, f"machine_{machine_id}{file_ext}")
-    if not os.path.exists(out_path):
-        content = requests.get(url, timeout=30).content
-        with open(out_path, "wb") as f:
-            f.write(content)
-
-    return info, out_path
-
-
-def _fetch_plate_data(session: requests.Session, plate_id: int) -> Optional[dict]:
-    """Fetch plate data from API and return plate info with length, width, true_depth, and category."""
-    try:
-        resp = session.get(f"{BASE_URL}/api/plates/{plate_id}", timeout=30)
-        resp.raise_for_status()
-        plate_data = resp.json()
-        if not isinstance(plate_data, dict):
-            return None
-        return plate_data
-    except Exception:
-        return None
 
 
 def start(data, session):
-    app = adsk.core.Application.get()
-    ui = app.userInterface
     try:
-        payload = data.get("payload")
-        if not isinstance(payload, dict):
-            payload = {}
-
-        try:
-            ui.workspaces.itemById("FusionSolidEnvironment").activate()
-            adsk.doEvents()
-        except Exception:
-            pass
-
-        # Create a new document instead of using existing one
-        new_doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
-        new_doc.activate()
-        time.sleep(0.5)
-
-        doc = app.activeDocument
-        design = adsk.fusion.Design.cast(
-            doc.products.itemByProductType("DesignProductType")
-        )
-        if not design:
-            design = adsk.fusion.Design.cast(app.activeProduct)
-        if not design:
-            raise RuntimeError("No active Design product.")
-
-        # Clear design but don't nuke CAM (we're creating a new file)
-        clear_design_nuke(design)
-        time.sleep(1.0)
-
-        assignments = _normalize_assignments(payload)
-        importFiles(
-            [
-                os.path.join(INITIAL_PATH, f"{child['part_id']}.step")
-                for child in assignments
-            ],
-            [child.get("quantity", 1) for child in assignments],
-        )
-
-        # Fetch plate data from API to get actual length, width, and true_depth
-        plate_id_raw = _get(payload, "plate_id", "plateId")
-        plate_data = None
-        if plate_id_raw is not None:
-            try:
-                plate_id_int = int(plate_id_raw)
-                plate_data = _fetch_plate_data(session, plate_id_int)
-            except Exception:
-                pass
-
-        # Use plate data from API if available, otherwise fall back to payload or defaults
-        if plate_data and isinstance(plate_data, dict):
-            length = float(plate_data.get("length", _get(payload, "length", default=24)))
-            width = float(plate_data.get("width", _get(payload, "width", default=48)))
-            true_depth = float(plate_data.get("true_depth", _get(payload, "true_depth", "trueDepth", default=0.125)))
-        else:
-            length = float(_get(payload, "length", default=24))
-            width = float(_get(payload, "width", default=48))
-            true_depth = float(_get(payload, "true_depth", "trueDepth", default=0.125))
-
-        AutoArrange(length, width)
-
-        # Handle tool_id as a list
-        tool_ids_raw = _get(payload, "tool_id", "toolId", "tool_ids")
-        tool_ids = []
-        if tool_ids_raw is not None:
-            if isinstance(tool_ids_raw, list):
-                tool_ids = [int(tid) for tid in tool_ids_raw if tid is not None]
-            else:
-                try:
-                    tool_ids = [int(tool_ids_raw)]
-                except Exception:
-                    pass
-
-        # Extract tool_items (specific tool GUIDs from within libraries)
-        tool_items_raw = _get(payload, "tool_items")
-        filter_guids = None
-        if isinstance(tool_items_raw, list) and tool_items_raw:
-            filter_guids = set()
-            for item in tool_items_raw:
-                if isinstance(item, dict):
-                    guid = item.get("tool_guid")
-                    if guid:
-                        filter_guids.add(str(guid))
-            if not filter_guids:
-                filter_guids = None
-
-        machine_id = _get(payload, "machine_id", "machineId")
-
-        try:
-            machine_id_int = int(machine_id) if machine_id is not None else None
-        except Exception:
-            machine_id_int = None
-
-        material_name = None
-        machine_name = None
-        machine_post_processor_path = None
-        template_path = os.path.join(
-            os.path.dirname(__file__), "../templates/Plates.f3dhsm-template"
-        )
-
-        tool_library_paths = []
-        tool_info = None
-        tool_list_cache = None
-
-        # Download machine post processor if machine_id is provided
-        if machine_id_int is not None:
-            try:
-                machine_info, machine_post_processor_path = (
-                    _download_machine_post_processor(
-                        session, machine_id_int, dest_dir=TOOLS_PATH
-                    )
+        payload = data["payload"]
+        rows, current, hashes, labels = plate_inputs(payload, session)
+        inputs = {"assignments": rows, "stock": current, "files": hashes}
+        layout = payload.get("arrangement") or {}
+        if (
+            layout.get("version") != 1
+            or layout.get("fingerprint") != fingerprint(inputs)
+            or layout.get("inputs") != inputs
+        ):
+            raise JobValidationError(
+                "The approved arrangement is missing or its inputs changed. Arrange this plate again."
+            )
+        with job_document():
+            occurrences, geometry = import_plate(rows, current, labels)
+            placements = layout.get("placements", [])
+            if sorted(p["index"] for p in placements) != list(range(len(occurrences))):
+                raise JobValidationError(
+                    "Approved layout does not contain every part exactly once."
                 )
-                machine_name = machine_info.get("name")
-            except Exception:
-                app.log(
-                    "Failed to download machine post processor:\n{}".format(
-                        traceback.format_exc()
-                    )
+            for p in placements:
+                transform = adsk.core.Matrix3D.create()
+                if not transform.setWithArray(p["transform"]):
+                    raise JobValidationError("Invalid approved placement.")
+                occurrences[p["index"]].transform2 = transform
+                validate(
+                    occurrences[p["index"]], current["thickness"], current["true_depth"]
                 )
-
-        # If no tool_ids provided, pick the first compatible one.
-        if not tool_ids:
-            try:
-                resp = session.get(f"{BASE_URL}/api/tools", timeout=30)
-                resp.raise_for_status()
-                tool_list_cache = resp.json()
-                if isinstance(tool_list_cache, dict) and isinstance(
-                    tool_list_cache.get("data"), list
-                ):
-                    tool_list_cache = tool_list_cache["data"]
-
-                if isinstance(tool_list_cache, list):
-                    for lib in tool_list_cache:
-                        if not isinstance(lib, dict):
-                            continue
-                        lib_id = lib.get("id")
-                        if lib_id is None:
-                            continue
-                        try:
-                            candidate_id = int(lib_id)
-                        except Exception:
-                            continue
-
-                        if machine_id_int is not None:
-                            machine_ids = lib.get("machine_ids") or []
-                            try:
-                                machine_ids = [int(x) for x in machine_ids]
-                            except Exception:
-                                machine_ids = []
-                        if machine_id_int not in machine_ids:
-                            continue
-
-                        tool_ids = [candidate_id]
-                        break
-            except Exception:
-                app.log(
-                    "Failed to list tool libraries:\n{}".format(traceback.format_exc())
+            validate_layout(
+                occurrences, current["length"], current["width"], layout["spacing"]
+            )
+            machine, libraries, guids = tooling(payload, session, current["material"])
+            template = os.path.join(
+                os.path.dirname(__file__), "../templates/Plates.f3dhsm-template"
+            )
+            patched = os.path.join(
+                TOOLS_PATH, f"plate_job_{int(data['id'])}.f3dhsm-template"
+            )
+            info = patch_cam_template_with_tool_libraries(
+                template,
+                patched,
+                libraries,
+                material_name=current["material"],
+                filter_guids=guids,
+            )
+            if info["missing"]:
+                raise JobValidationError(
+                    "Required template tools are missing from the selected libraries."
                 )
-
-        # Download all tool libraries for the provided tool_ids
-        seen_tool_ids = set()
-        for tool_id_int in tool_ids:
-            if tool_id_int in seen_tool_ids:
-                continue
-            seen_tool_ids.add(tool_id_int)
-            try:
-                tool_info, tool_json_path = _download_tool_library_json(
-                    session, tool_id_int, dest_dir=TOOLS_PATH
-                )
-                tool_library_paths.append(tool_json_path)
-                # Use material from first tool library
-                if material_name is None:
-                    material_name = _first_material_name(
-                        session, tool_info.get("material_ids")
-                    )
-            except Exception:
-                app.log(
-                    "Failed to download tool library:\n{}".format(
-                        traceback.format_exc()
-                    )
-                )
-
-        # If the chosen libraries don't contain every required tool, allow fallbacks.
-        if tool_ids and machine_id_int is not None:
-            try:
-                if tool_list_cache is None:
-                    resp = session.get(f"{BASE_URL}/api/tools", timeout=30)
-                    resp.raise_for_status()
-                    tool_list_cache = resp.json()
-                    if isinstance(tool_list_cache, dict) and isinstance(
-                        tool_list_cache.get("data"), list
-                    ):
-                        tool_list_cache = tool_list_cache["data"]
-
-                material_ids_hint = []
-                # Get material_ids from first tool library
-                if tool_library_paths:
-                    try:
-                        first_tool_info, _ = _download_tool_library_json(
-                            session, tool_ids[0], dest_dir=TOOLS_PATH
-                        )
-                        if isinstance(first_tool_info, dict) and isinstance(
-                            first_tool_info.get("material_ids"), list
-                        ):
-                            material_ids_hint = first_tool_info.get("material_ids")
-                            try:
-                                material_ids_hint = [
-                                    int(x) for x in material_ids_hint if x is not None
-                                ]
-                            except Exception:
-                                material_ids_hint = []
-                        else:
-                            material_ids_hint = []
-                    except Exception:
-                        pass
-
-                seen_ids = set(tool_ids)
-                if isinstance(tool_list_cache, list):
-                    for lib in tool_list_cache:
-                        if not isinstance(lib, dict):
-                            continue
-                        lib_id = lib.get("id")
-                        if lib_id is None:
-                            continue
-                        try:
-                            lib_id_int = int(lib_id)
-                        except Exception:
-                            continue
-                        if lib_id_int in seen_ids:
-                            continue
-
-                        machine_ids = lib.get("machine_ids") or []
-                        try:
-                            machine_ids = [int(x) for x in machine_ids]
-                        except Exception:
-                            machine_ids = []
-                        if machine_id_int not in machine_ids:
-                            continue
-
-                        if material_ids_hint:
-                            lib_material_ids = lib.get("material_ids") or []
-                            try:
-                                lib_material_ids = [int(x) for x in lib_material_ids]
-                            except Exception:
-                                lib_material_ids = []
-                            if not set(material_ids_hint).intersection(
-                                lib_material_ids
-                            ):
-                                continue
-
-                        _, extra_path = _download_tool_library_json(
-                            session, lib_id_int, dest_dir=TOOLS_PATH
-                        )
-                        tool_library_paths.append(extra_path)
-                        seen_ids.add(lib_id_int)
-            except Exception:
-                app.log(
-                    "Failed to add fallback tool libraries:\n{}".format(
-                        traceback.format_exc()
-                    )
-                )
-
-        # Fetch machine name if not already set
-        if machine_name is None and machine_id is not None:
-            try:
-                machine_name = _machine_name(session, machine_id)
-            except Exception:
-                app.log(
-                    "Failed to fetch machine name:\n{}".format(traceback.format_exc())
-                )
-
-        if tool_library_paths:
-            try:
-                # Create a unique template name based on all tool_ids
-                tool_ids_str = (
-                    "_".join(str(tid) for tid in sorted(tool_ids))
-                    if tool_ids
-                    else "none"
-                )
-                patched_template = os.path.join(
-                    TOOLS_PATH,
-                    f"Plates_tool{tool_ids_str}_machine{machine_id_int}.f3dhsm-template",
-                )
-                patch_info = patch_cam_template_with_tool_libraries(
-                    template_path,
-                    patched_template,
-                    tool_library_paths,
-                    material_name=material_name,
-                    filter_guids=filter_guids,
-                )
-                if patch_info.get("missing"):
-                    app.log(
-                        f"Template tool matches missing: {patch_info.get('missing')}"
-                    )
-                template_path = patched_template
-            except Exception:
-                app.log(
-                    "Failed to patch CAM template:\n{}".format(traceback.format_exc())
-                )
-
-        # Use category thickness (nominal part thickness) from plate data for the depth parameter
-        # This allows the offset calculation (true_depth - thickness) to account for
-        # the difference between actual stock thickness and nominal part thickness
-        if plate_data:
-            category = plate_data.get("category", {})
-            thickness = float(category.get("thickness", true_depth))
-        else:
-            thickness = float(
-                _get(
-                    payload,
-                    "thickness",
-                    default=_get(payload, "true_depth", "trueDepth", default=0.125),
+            validate_template_tool_reach(patched, current["true_depth"])
+            # Do not allow a selected cutter to violate the approved layout gap.
+            for path in libraries:
+                with open(path, encoding="utf8") as stream:
+                    library = json.load(stream)
+                for tool in library.get("data", []):
+                    if tool.get("guid") in guids and _is_endmill_tool(tool):
+                        diameter = _tool_diameter(tool)
+                        if diameter <= 0 or diameter + 0.01 > layout["spacing"] + 1e-8:
+                            raise JobValidationError(
+                                "Selected cutter exceeds the approved layout clearance. Use a smaller cutter or arrange with greater spacing."
+                            )
+            SetupGenerator(
+                machine["name"],
+                current["true_depth"],
+                current["material"],
+                current["thickness"],
+                stock_length=current["length"],
+                stock_width=current["width"],
+                template_path=patched,
+            )
+            DeleteToolpaths(has_pockets=any(g["has_pockets"] for g in geometry))
+            name = f"plate_{int(payload['plate_id'])}_job_{int(data['id'])}"
+            directory = os.path.join(FINAL_PATH, name)
+            if os.path.exists(directory):
+                shutil.rmtree(directory)
+            manifest = export(name, payload["machine_id"])
+            design = adsk.fusion.Design.cast(
+                adsk.core.Application.get().activeDocument.products.itemByProductType(
+                    "DesignProductType"
                 )
             )
-
-        SetupGenerator(
-            machine_name or _get(payload, "machine"),
-            true_depth,
-            material_name or _get(payload, "material"),
-            thickness,
-            template_path=template_path,
-        )
-        DeleteToolpaths()
-
-        total_machining_time = None
-        try:
-            cam_product = app.activeDocument.products.itemByProductType("CAMProductType")
-            cam = adsk.cam.CAM.cast(cam_product) if cam_product else None
-            if cam:
-                total_machining_time = _total_machining_time(cam)
-        except Exception:
-            app.log("Failed to compute machining time:\n{}".format(traceback.format_exc()))
-
-        plate_id = str(_get(payload, "plate_id", "plateId", default="cam_plate"))
-        job_id = str(data.get("id", "unknown"))
-
-        # Save the document to AutoCAM Drop folder
-        try:
-            # Get the AutoCAM Drop folder
-            data_project = app.data.dataProjects.item(1)
-            root_folder = data_project.rootFolder
-            autocam_drop_folder = root_folder.dataFolders.itemByName("AutoCAM Drop")
-
-            if autocam_drop_folder is None:
-                app.log("AutoCAM Drop folder not found, creating it...")
-                autocam_drop_folder = root_folder.dataFolders.add("AutoCAM Drop")
-
-            # Save the document with Plate<plate_id>Job<job_id> format
-            doc_name = f"Plate{plate_id}Job{job_id}"
-            # Check if file already exists and delete it
-            try:
-                existing_file = autocam_drop_folder.dataFiles.itemByName(doc_name)
-                if existing_file:
-                    existing_file.deleteMe()
-            except Exception:
-                pass
-
-            # Save the document
-            doc.saveAs(doc_name, autocam_drop_folder, "", "")
-            app.log(f"Saved document '{doc_name}' to AutoCAM Drop folder")
-
-        except Exception as e:
-            app.log(
-                f"Failed to save document to AutoCAM Drop folder:\n{traceback.format_exc()}"
+            options = design.exportManager.createFusionArchiveExportOptions(
+                os.path.join(directory, "review.f3d")
             )
-
-        export_dir = os.path.join(FINAL_PATH, plate_id)
-        try:
-            shutil.rmtree(export_dir)
-        except FileNotFoundError:
-            pass
-
-        export(plate_id, machine_id_int)
-
-        zip_base = os.path.join(FINAL_PATH, plate_id)
-        zip_path = f"{zip_base}.zip"
-        try:
-            os.remove(zip_path)
-        except FileNotFoundError:
-            pass
-
-        zip_path = shutil.make_archive(zip_base, "zip", export_dir)
-        shutil.rmtree(export_dir, ignore_errors=True)
-
-        completion_data = {}
-        if total_machining_time is not None:
-            completion_data["total_machining_time"] = total_machining_time
-
-        with open(zip_path, "rb") as bundle_file:
-            resp = session.post(
-                f"{BASE_URL}/api/jobs/complete",
-                files={
-                    "data": (
-                        None,
-                        json.dumps(completion_data),
-                        "application/json",
-                    ),
-                    "file": (
-                        f"{plate_id}.zip",
-                        bundle_file,
-                        "application/zip",
-                    ),
-                },
-                timeout=30,
-            )
-        app.log(str(resp.status_code) + " " + resp.reason)
-        ensure_completion_response(
-            session,
-            resp,
-            f"Plate {plate_id} job {job_id} completion upload",
-        )
-        doc.close(False)
-        app.log(f"Closed document '{doc_name}'")
-        try:
-            if resp.ok:
-                os.remove(zip_path)
-        except Exception:
-            pass
-
-        try:
-            ui.workspaces.itemById("FusionSolidEnvironment").activate()
-        except Exception:
-            pass
-
-    except Exception:
-        if app:
-            app.log("Failed:\n{}".format(traceback.format_exc()))
-        send_job_error(session, traceback.format_exc())
+            if not design.exportManager.execute(options):
+                raise JobValidationError("Could not export the Fusion review document.")
+            bundle = shutil.make_archive(directory, "zip", directory)
+            with open(bundle, "rb") as stream:
+                response = session.post(
+                    session.base_url + "/api/jobs/complete",
+                    files={
+                        "data": (
+                            None,
+                            json.dumps(
+                                {
+                                    "review_required": True,
+                                    "program_count": len(manifest),
+                                }
+                            ),
+                            "application/json",
+                        ),
+                        "file": (name + ".zip", stream, "application/zip"),
+                    },
+                    timeout=60,
+                )
+            ensure_completion_response(session, response, "Plate CAM completion")
+            shutil.rmtree(directory)
+            os.remove(bundle)
+    except Exception as error:
+        adsk.core.Application.get().log(str(error))
+        send_job_error(session, str(error))

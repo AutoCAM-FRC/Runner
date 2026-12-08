@@ -11,6 +11,7 @@ from .workflows import camPlate as camPlate
 from .workflows import camTube as camTube
 from .workflows import setupTemp as setupTemp
 from .config import *
+from .servers import Server, parse_servers
 import requests
 
 _ADDIN_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -22,7 +23,7 @@ _app = adsk.core.Application.cast(None)
 _ui = adsk.core.UserInterface.cast(None)
 _server_thread = None  # type: Optional[threading.Thread]
 _stop_event = None  # type: Optional[threading.Event]
-session = None  # type: Optional[requests.Session]
+sessions = []  # type: List[requests.Session]  # one per server, highest priority first
 _custom_event = None  # type: Optional[adsk.core.CustomEvent]
 _handlers = []  # type: List[adsk.core.EventHandler]
 _job_queue = queue.Queue()  # type: queue.Queue
@@ -60,23 +61,73 @@ def _fire_job_queue_event() -> None:
         pass
 
 
+def _make_session(server: Server) -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"Authorization": f"Bearer {server.api_key}"})
+    # Workflows build every URL from session.base_url, so a job always talks to the
+    # server it came from.
+    session.base_url = server.base_url
+    session.server_name = server.name
+    return session
+
+
 def _process_job(job: dict, session: requests.Session) -> None:
-    kind = job.get("kind")
-    _app.log(str(job))
-    if kind == "plate:cam":
-        camPlate.start(job, session)
-    elif kind == "box_tube":
-        camTube.start(job, session)
-    elif kind == "plate:arrange":
-        importPlate.start(job, session)
-    else:
-        raise ValueError(f"Unknown job type: {kind!r}")
+    from .workflows.job_status import send_job_error
+
+    if not job.get("claim_token"):
+        raise RuntimeError(
+            "Server does not support job claim tokens. Update WebUI and runner together."
+        )
+    _queue_log(f"[{session.server_name}] Starting {job.get('kind')} job {job.get('id')}")
+    scoped = requests.Session()
+    scoped.headers.update(session.headers)
+    scoped.base_url = session.base_url
+    scoped.server_name = session.server_name
+    scoped.headers.update(
+        {
+            "X-AutoCAM-Job-Id": str(job["id"]),
+            "X-AutoCAM-Claim-Token": job["claim_token"],
+        }
+    )
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def heartbeat():
+        heartbeat_session = requests.Session()
+        heartbeat_session.headers.update(scoped.headers)
+        while not stop.wait(20):
+            try:
+                result = heartbeat_session.post(
+                    scoped.base_url + "/api/jobs/heartbeat", timeout=15
+                )
+                result.raise_for_status()
+            except Exception:
+                lost.set()
+                _queue_log(
+                    "Job heartbeat failed. The server will reject expired results."
+                )
+
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
+    try:
+        kind = job.get("kind")
+        if kind == "plate:cam":
+            camPlate.start(job, scoped)
+        elif kind == "box_tube":
+            camTube.start(job, scoped)
+        elif kind == "plate:arrange":
+            importPlate.start(job, scoped)
+        else:
+            send_job_error(scoped, "Unsupported job kind")
+    finally:
+        stop.set()
+        worker.join(timeout=16)
+        scoped.close()
 
 
 class _JobQueueEventHandler(adsk.core.CustomEventHandler):
-    def __init__(self, session: requests.Session):
+    def __init__(self):
         super().__init__()
-        self.session = session
 
     def notify(self, args: "adsk.core.CustomEventArgs") -> None:
         try:
@@ -96,13 +147,13 @@ class _JobQueueEventHandler(adsk.core.CustomEventHandler):
 
             while True:
                 try:
-                    job = _job_queue.get_nowait()
+                    job, job_session = _job_queue.get_nowait()
                 except queue.Empty:
                     break
 
                 _job_processing.set()
                 try:
-                    _process_job(job, session=self.session)
+                    _process_job(job, session=job_session)
                 except Exception:
                     if _app:
                         _app.log(
@@ -256,43 +307,43 @@ def _startup_key_gate(
     return api_key
 
 
-def handleServer(temp_dir: str, stop_event: threading.Event):
+def _poll_server(session: requests.Session) -> Optional[dict]:
+    """Ask one server for a job. Returns the job, or None when it has nothing queued."""
+    response = session.post(f"{session.base_url}/api/jobs/request", timeout=30)
+    if response.status_code == 204:
+        return None
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise TypeError(f"Unexpected job payload type: {type(data)}")
+    if not isinstance(data.get("payload"), dict):
+        data["payload"] = {}
+    return data
+
+
+def handleServer(temp_dir: str, stop_event: threading.Event, server_sessions: List[requests.Session]):
     while not stop_event.is_set():
         try:
-            time.sleep(5)
+            if stop_event.wait(5):
+                break
             if _job_processing.is_set() or not _job_queue.empty():
                 stop_event.wait(0.2)
                 continue
-            if session is None:
-                raise RuntimeError("HTTP session not initialized.")
-            response = session.post(
-                f"{BASE_URL}/api/jobs/request",
-                timeout=30,
-            )
-            if stop_event.is_set():
+            # Highest-priority server first; one server being down must not block the rest.
+            for session in server_sessions:
+                if stop_event.is_set():
+                    break
+                try:
+                    job = _poll_server(session)
+                except Exception:
+                    _queue_log(f"[{session.server_name}] Error requesting a job:\n{traceback.format_exc()}")
+                    continue
+                if job is None or stop_event.is_set():
+                    continue
+                _job_queue.put((job, session))
+                _fire_job_queue_event()
                 break
-            if response.status_code == 204:
-                stop_event.wait(0.5)
-                continue
-            data = response.json()
-            if not isinstance(data, dict):
-                raise TypeError(f"Unexpected job payload type: {type(data)}")
-            payload = data.get("payload")
-            if not isinstance(payload, dict):
-                payload = {}
-                data["payload"] = payload
-            try:
-                if isinstance(payload, dict) and payload.get("assignments"):
-                    setupTemp.downloadFiles(temp_dir, data, session)
-            except Exception:
-                _queue_log(
-                    f"Error downloading files:\n{traceback.format_exc()}"
-                )
-
-            if stop_event.is_set():
-                break
-            _job_queue.put(data)
-            _fire_job_queue_event()
+            stop_event.wait(0.5)
         except Exception:
             try:
                 _queue_log(f"Error handling job:\n{traceback.format_exc()}")
@@ -310,7 +361,7 @@ def run(_context):
     try:
         fusion_app = adsk.core.Application.get()
         ui = fusion_app.userInterface
-        global _app, _ui, _server_thread, _stop_event, session, _custom_event, _handlers
+        global _app, _ui, _server_thread, _stop_event, sessions, _custom_event, _handlers
         _app, _ui = fusion_app, ui
 
         api_key = _startup_key_gate(
@@ -320,8 +371,17 @@ def run(_context):
             ui.messageBox("Add-in not started (no API key set).")
             return
 
-        session = requests.Session()
-        session.headers.update({"Authorization": f"Bearer {api_key}"})
+        try:
+            with open(_ENV_PATH, "r", encoding="utf-8") as f:
+                servers = parse_servers(f.read())
+        except FileNotFoundError:
+            servers = []
+        if not servers:
+            # The key was just entered in the prompt; use the configured (or default) URL.
+            servers = [Server(name=BASE_URL, base_url=BASE_URL.rstrip("/"), api_key=api_key)]
+        sessions = [_make_session(server) for server in servers]
+        _app.log("AutoCAM runner polling, highest priority first: " + ", ".join(
+            f"{server.name} ({server.base_url}, key {_mask_api_key(server.api_key)})" for server in servers))
 
         _job_processing.clear()
         _drain_queue(_job_queue)
@@ -333,7 +393,7 @@ def run(_context):
             pass
 
         _custom_event = _app.registerCustomEvent(_JOB_QUEUE_EVENT_ID)
-        handler = _JobQueueEventHandler(session)
+        handler = _JobQueueEventHandler()
         _custom_event.add(handler)
         _handlers.append(handler)
 
@@ -341,7 +401,7 @@ def run(_context):
         _stop_event = threading.Event()
         _server_thread = threading.Thread(
             target=handleServer,
-            args=(temp, _stop_event),
+            args=(temp, _stop_event, sessions),
             daemon=True,
         )
         _server_thread.start()
@@ -354,7 +414,7 @@ def run(_context):
 
 def stop(context):
     try:
-        global _stop_event, _server_thread, _custom_event, _handlers, session
+        global _stop_event, _server_thread, _custom_event, _handlers, sessions
         if _stop_event:
             _stop_event.set()
         if _server_thread and _server_thread.is_alive():
@@ -366,12 +426,12 @@ def stop(context):
             pass
         _custom_event = None
         _handlers = []
-        if session:
+        for session in sessions:
             try:
                 session.close()
             except Exception:
                 pass
-        session = None
+        sessions = []
         _job_processing.clear()
         _drain_queue(_job_queue)
         _drain_queue(_log_queue)

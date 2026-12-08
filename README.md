@@ -95,6 +95,10 @@ cp .env.example .env
 
 `API_KEY` is stored locally in `.env` (git-ignored). The add-in can also prompt for the key on startup and write it to `.env` for you.
 
+### One Fusion machine, several AutoCAM sites
+
+Add numbered entries to `.env` and the same add-in serves every site: `NAME_2`, `BASE_URL_2`, `API_KEY_2`, then `_3`, and so on. Each cycle it asks server 1 for a job first, then 2, so lower numbers win. Fusion runs one job at a time, so a running job is never interrupted; a server that is down or errors is skipped for that cycle. The Text Command window lists the servers at startup and tags each job with the server it came from.
+
 ## 🗂 Project Structure
 
 | Path | Purpose |

@@ -4,36 +4,77 @@ import adsk.fusion
 import adsk.cam
 import os
 from typing import Optional
+from .PlateGeometry import validate
+from ..lib.job_safety import JobValidationError, positive, validate_cam_model_bounds
+from .CamGeometry import bounds_signature
 
 
 def SetupGenerator(
-    machine, truedepth, material, depth, *, template_path: Optional[str] = None
+    machine,
+    truedepth,
+    material,
+    depth,
+    *,
+    stock_length,
+    stock_width,
+    template_path: Optional[str] = None,
 ):
     app = adsk.core.Application.get()
     ui = app.userInterface
     camWS: adsk.core.Workspace = ui.workspaces.itemById("FusionSolidEnvironment")
     camWS: adsk.core.Workspace = ui.workspaces.itemById("CAMEnvironment")
     comp: adsk.fusion.Component = app.activeProduct.rootComponent
+    depth = positive(depth, "Nominal thickness")
+    truedepth = positive(truedepth, "Actual stock thickness")
     occurances = []
     for occ in comp.allOccurrences:
-        if occ.bRepBodies.count > 0:
-            occurances.append(occ.bRepBodies.item(0))
+        validate(occ, depth, truedepth)
+        occurances.append(occ)
+    if not occurances:
+        raise JobValidationError("No valid plate bodies were imported.")
     app.log(str(len(occurances)) + " parts to setup")
+    # Model the entered sheet exactly. Relative-box stock silently shrinks to
+    # occupied parts and moves the stock-based work origin on sparse layouts.
+    length = positive(stock_length, "Stock length") * 2.54
+    width = positive(stock_width, "Stock width") * 2.54
+    height = truedepth * 2.54
+    box = adsk.core.OrientedBoundingBox3D.create(
+        adsk.core.Point3D.create(40 + length / 2, width / 2, height / 2),
+        adsk.core.Vector3D.create(1, 0, 0),
+        adsk.core.Vector3D.create(0, 1, 0),
+        length,
+        width,
+        height,
+    )
+    solid = adsk.fusion.TemporaryBRepManager.get().createBox(box)
+    design = adsk.fusion.Design.cast(
+        app.activeDocument.products.itemByProductType("DesignProductType")
+    )
+    if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
+        feature = comp.features.baseFeatures.add()
+        feature.startEdit()
+        try:
+            stock_body = comp.bRepBodies.add(solid, feature)
+        finally:
+            feature.finishEdit()
+    else:
+        stock_body = comp.bRepBodies.add(solid)
+    stock_body.name = "AutoCAM stock - verify actual sheet dimensions"
+    stock_body.isLightBulbOn = False
+    expected_bounds = [bounds_signature(occ) for occ in occurances]
     camWS.activate()
     cam = adsk.cam.CAM.cast(
         app.activeDocument.products.itemByProductType("CAMProductType")
     )
     setupInput = cam.setups.createInput(0)
     setupInput.name = "Setup"
+    setupInput.models = occurances
+    setupInput.stockSolids = [stock_body]
     setup = cam.setups.add(setupInput)
-    setup.stockMode = adsk.cam.SetupStockModes.RelativeBoxStock
-    setup.parameters.itemByName("job_stockOffsetMode").expression = "'all'"
-    setup.parameters.itemByName("job_stockOffsetXBack").expression = ".5 in"
-    setup.parameters.itemByName("job_stockOffsetYFront").expression = ".5 in"
-    setup.parameters.itemByName("job_stockOffsetZFront").expression = (
-        f"{truedepth-depth} in"
-    )
     setup.parameters.itemByName("job_model").value.value = occurances
+    validate_cam_model_bounds(
+        expected_bounds, [bounds_signature(model) for model in setup.models]
+    )
     setup.parameters.itemByName("wcs_orientation_mode").expression = "'axesXY'"
     setup.parameters.itemByName("wcs_orientation_axisX").value.value = [
         comp.yConstructionAxis
