@@ -17,37 +17,44 @@ def waitForGeneration(setup, waitforcontour=False, timeout=300):
         time.sleep(0.1)
 
 
+def _optional_and_empty(op, has_pockets):
+    """Operations that may be dropped: the helper, drills with no matching
+    holes, and pockets on plates with no pockets. Any other failed operation
+    may be missing machining and must never disappear."""
+    if op.name == "Suppress":
+        return True
+    warning = str(op.warning or "").lower()
+    if op.strategy == "drill" and not op.error and "no holes to drill" in warning:
+        return True
+    return (not has_pockets and op.strategy in ("pocket_new", "pocket_clearing")
+            and "empty" in warning)
+
+
 def DeleteToolpaths(*, has_pockets=True):
     cam = adsk.cam.CAM.cast(
         adsk.core.Application.get().activeDocument.products.itemByProductType(
             "CAMProductType"
         )
     )
+    suppressed = 0
+    for setup in cam.setups:
+        waitForGeneration(setup, True)
+        for op in list(setup.operations):
+            if _optional_and_empty(op, has_pockets):
+                op.isSuppressed = True
+                suppressed += 1
+    if suppressed:
+        # Pockets rest-machine after the drills; suppressing an empty drill
+        # leaves them out of date, so regenerate whatever is no longer valid.
+        cam.generateAllToolpaths(skipValid=True)
     count = 0
     for setup in cam.setups:
         waitForGeneration(setup, True)
         for op in list(setup.operations):
-            if op.name == "Suppress":
-                op.isSuppressed = True
+            if op.isSuppressed:
                 continue
             warning = str(op.warning or "")
             error = str(op.error or "")
-            # A template drill operation with no holes is optional. Other failed
-            # operations may represent missing machining and must never disappear.
-            if (
-                op.strategy == "drill"
-                and not error
-                and "no holes to drill" in warning.lower()
-            ):
-                op.isSuppressed = True
-                continue
-            if (
-                not has_pockets
-                and op.strategy in ("pocket_new", "pocket_clearing")
-                and "empty" in warning.lower()
-            ):
-                op.isSuppressed = True
-                continue
             if (
                 not op.isToolpathValid
                 or not op.hasToolpath
@@ -65,8 +72,9 @@ def DeleteToolpaths(*, has_pockets=True):
                         "Select a smaller end mill or review the ramp settings and feature coverage in Fusion. "
                         "Automatic CAM will not assume an empty operation is complete."
                     )
+                state = f"(valid={op.isToolpathValid}, has toolpath={op.hasToolpath})"
                 raise JobValidationError(
-                    f"Toolpath {op.name!r} needs review: {error or warning or 'invalid toolpath'} {guidance}"
+                    f"Toolpath {op.name!r} needs review: {error or warning or 'invalid toolpath ' + state} {guidance}"
                 )
             count += 1
     if not count:

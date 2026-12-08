@@ -821,8 +821,11 @@ def patch_cam_template_with_tool_libraries(
             replaced += len(clones)
 
     if pocket_template is not None and endmill_candidates:
-        # One smallest cutter covers accessible holes/pockets without rest-stock
-        # dependencies on optional drilling operations.
+        # One smallest cutter covers the holes and pockets. When the plate has
+        # drill operations they run first, and the pocket machines only the rest
+        # material: holes too small for the end mill's ramp are left to the
+        # drills, and any hole no drill cut is still reported as unreachable.
+        drills_first = drill_template is not None
         sorted_endmills = [
             min(endmill_candidates, key=lambda entry: entry[2] or float("inf"))
         ]
@@ -839,7 +842,7 @@ def patch_cam_template_with_tool_libraries(
                 tool_library_version=idx.get("version"),
                 material_name=material_name,
             )
-            _set_rest_machining(clone)
+            _set_rest_machining(clone, enabled=drills_first)
             clone.set("description", f"Pocket {index + 1} ({_tool_display_name(tool)})")
             clones.append(clone)
             handled_templates.add(id(clone))

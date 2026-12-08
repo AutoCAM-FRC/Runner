@@ -264,8 +264,19 @@ class TemplateTests(unittest.TestCase):
                         for p in pocket.findall("n:parameter", ns)
                     }
                     self.assertEqual(params["tool_feedCutting"], "50.0 in/min")
-                    self.assertEqual(params["useRestMachining"], "false")
+                    # Drills run first; the pocket leaves the holes they cut.
+                    self.assertEqual(params["useRestMachining"], "true" if template == "Plates" else "false")
                     self.assertEqual(params["useStockToLeave"], "false")
+            library["data"] = library["data"][:2]
+            path.write_text(json.dumps(library))
+            tools.patch_cam_template_with_tool_libraries(
+                str(ROOT / "templates" / "Plates.f3dhsm-template"), str(output), [str(path)],
+                material_name="Aluminum")
+            root = ET.parse(output).getroot()
+            ns = {"n": tools._TEMPLATE_NS}
+            (pocket,) = [t for t in root if t.get("strategy") == "pocket_new"]
+            params = {p.get("name"): p.get("expression") for p in pocket.findall("n:parameter", ns)}
+            self.assertEqual(params["useRestMachining"], "false")
 
 
 class ExportTests(unittest.TestCase):
