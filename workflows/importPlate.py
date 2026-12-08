@@ -11,9 +11,9 @@ from ..lib.job_safety import fingerprint
 def start(data, session):
     try:
         payload = data["payload"]
-        rows, current, hashes = plate_inputs(payload, session)
+        rows, current, hashes, labels = plate_inputs(payload, session)
         with job_document():
-            occurrences, geometry = import_plate(rows, current)
+            occurrences, geometry = import_plate(rows, current, labels)
             arranged = AutoArrange(current["length"], current["width"])
             part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
 

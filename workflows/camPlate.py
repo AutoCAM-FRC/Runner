@@ -23,7 +23,7 @@ from .job_status import ensure_completion_response, send_job_error
 def start(data, session):
     try:
         payload = data["payload"]
-        rows, current, hashes = plate_inputs(payload, session)
+        rows, current, hashes, labels = plate_inputs(payload, session)
         inputs = {"assignments": rows, "stock": current, "files": hashes}
         layout = payload.get("arrangement") or {}
         if (
@@ -35,7 +35,7 @@ def start(data, session):
                 "The approved arrangement is missing or its inputs changed. Arrange this plate again."
             )
         with job_document():
-            occurrences, geometry = import_plate(rows, current)
+            occurrences, geometry = import_plate(rows, current, labels)
             placements = layout.get("placements", [])
             if sorted(p["index"] for p in placements) != list(range(len(occurrences))):
                 raise JobValidationError(

@@ -167,6 +167,12 @@ def pack_rectangles(rectangles, length, width, spacing=0.26, frame=0.5):
     }
 
 
+def _fmt_bounds(bounds):
+    if not bounds:
+        return "none"
+    return "[" + ", ".join(f"{v:.4f}" for v in bounds) + "]"
+
+
 def validate_cam_model_bounds(expected, actual, tolerance_cm=0.002):
     """Reject a stale CAM model before generating any toolpath (coordinates in cm)."""
     remaining = list(actual)
@@ -179,11 +185,32 @@ def validate_cam_model_bounds(expected, actual, tolerance_cm=0.002):
                 remaining.pop(index)
                 break
         else:
+            nearest = min(
+                remaining,
+                key=lambda c: max((abs(a - b) for a, b in zip(bounds, c)), default=math.inf),
+                default=None,
+            )
             raise JobValidationError(
                 "Fusion CAM model positions differ from the approved geometry. "
-                "Arrange again; if this repeats, restart Fusion and use a manual setup."
+                "Arrange again; if this repeats, restart Fusion and use a manual setup. "
+                f"(expected {_fmt_bounds(bounds)}, nearest {_fmt_bounds(nearest)} cm)"
             )
     if remaining or not expected:
         raise JobValidationError(
             "Fusion CAM model contains missing or extra parts. Arrange again."
         )
+
+
+def part_kind(content):
+    """Return "step" or "dxf" for a part upload, or raise for anything else."""
+    head = content[:4096]
+    if b"ISO-10303-21" in head:
+        return "step"
+    if head.startswith(b"AutoCAD Binary DXF"):
+        raise JobValidationError("Binary DXF is not supported. Export the part as an ASCII DXF.")
+    text = head.decode("latin-1").replace("\r", "")
+    if text.lstrip().startswith("0\n") and "SECTION" in text:
+        return "dxf"
+    raise JobValidationError(
+        "Part file is neither a STEP solid nor a DXF outline. Upload a .step/.stp or .dxf file."
+    )

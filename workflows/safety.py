@@ -8,8 +8,9 @@ import adsk.core
 import adsk.fusion
 from ..config import INITIAL_PATH, TOOLS_PATH
 import requests
-from ..lib.job_safety import JobValidationError, assignments, stock
+from ..lib.job_safety import JobValidationError, assignments, part_kind, stock
 from ..commands.MultiImport import importFiles
+from ..commands.DxfImport import import_dxf
 from ..commands.PlateGeometry import orient, validate
 
 
@@ -22,7 +23,7 @@ def get_json(session, endpoint):
     return result
 
 
-def download(url, path, *, step=False):
+def download(url, path, *, step=False, kinds=False):
     # Never send the API bearer token to object storage, and never reuse cached bytes.
     response = requests.get(url, timeout=(10, 60))
     response.raise_for_status()
@@ -33,6 +34,8 @@ def download(url, path, *, step=False):
         raise JobValidationError(
             "Upload is not a STEP solid model. Export a .step/.stp file."
         )
+    if kinds:
+        path = f"{path}.{part_kind(content)}"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
     try:
@@ -42,7 +45,8 @@ def download(url, path, *, step=False):
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-    return hashlib.sha256(content).hexdigest()
+    digest = hashlib.sha256(content).hexdigest()
+    return (digest, path) if kinds else digest
 
 
 @contextlib.contextmanager
@@ -76,27 +80,51 @@ def plate_inputs(payload, session):
         raise JobValidationError(
             "Plate settings changed after this job was queued. Arrange again."
         )
-    hashes = {}
+    hashes, labels = {}, {}
     for row in rows:
         pid = row["part_id"]
         part = get_json(session, f"/api/parts/{pid}")
-        hashes[str(pid)] = download(
-            part["file"], os.path.join(INITIAL_PATH, f"{pid}.step"), step=True
-        )
-    return rows, current, hashes
+        labels[pid] = part_label(pid, part)
+        base = os.path.join(INITIAL_PATH, str(pid))
+        for stale in (f"{base}.step", f"{base}.dxf"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        hashes[str(pid)], _ = download(part["file"], base, kinds=True)
+    return rows, current, hashes, labels
 
 
-def import_plate(rows, current):
-    importFiles(
-        [os.path.join(INITIAL_PATH, f"{r['part_id']}.step") for r in rows],
-        [r["quantity"] for r in rows],
-    )
+def part_label(pid, part):
+    """How an error names a part: its ticket and name when known."""
+    words = [str(part.get(k)).strip() for k in ("ticket", "name") if part.get(k)]
+    return " ".join(words) or f"Part {pid}"
+
+
+def part_file(pid):
+    base = os.path.join(INITIAL_PATH, str(pid))
+    for kind in ("step", "dxf"):
+        if os.path.exists(f"{base}.{kind}"):
+            return kind, f"{base}.{kind}"
+    raise JobValidationError(f"Part {pid} was not downloaded. Run the job again.")
+
+
+def import_plate(rows, current, labels=None):
+    # Import in assignment order: callers pair occurrences with rows by position.
+    for row in rows:
+        kind, path = part_file(row["part_id"])
+        if kind == "dxf":
+            try:
+                import_dxf(path, row["quantity"], current["thickness"], str(row["part_id"]))
+            except JobValidationError as exc:
+                label = (labels or {}).get(row["part_id"], f"Part {row['part_id']}")
+                raise JobValidationError(f"{label}: {exc}") from exc
+        else:
+            importFiles([path], [row["quantity"]])
     app = adsk.core.Application.get()
     occurrences = list(app.activeProduct.rootComponent.allOccurrences)
     expected = sum(r["quantity"] for r in rows)
     if len(occurrences) != expected:
         raise JobValidationError(
-            "STEP import contains an assembly or missing bodies. Export one solid per part."
+            "A STEP import contains an assembly or missing bodies. Export one solid per part."
         )
     geometry = []
     for occ in occurrences:
