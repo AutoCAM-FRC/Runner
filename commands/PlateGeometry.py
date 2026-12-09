@@ -3,7 +3,7 @@
 import math
 import adsk.core
 import adsk.fusion
-from ..lib.job_safety import JobValidationError, check_thickness
+from ..lib.job_safety import JobValidationError, check_thickness, round_hole_diameter
 
 
 def body_for(occurrence):
@@ -69,6 +69,71 @@ def orient(occurrence):
     occurrence.transform2 = transform
 
 
+
+WALL_SAMPLES = 6  # per parameter direction
+WALL_NORMAL_Z = 1e-4  # a vertical wall's normal has no Z component
+
+
+def is_vertical_wall(face):
+    """A curved side wall swept straight up from a 2D outline (a DXF spline or
+    an irregular profile): every normal on it is horizontal, so a 2.5D contour
+    or pocket cuts it exactly. Tapers, fillets and freeform faces fail."""
+    evaluator = face.evaluator
+    extent = evaluator.parametricRange()
+    low, high = extent.minPoint, extent.maxPoint
+    params = []
+    for i in range(WALL_SAMPLES):
+        for j in range(WALL_SAMPLES):
+            u = low.x + (high.x - low.x) * (i + 0.5) / WALL_SAMPLES
+            v = low.y + (high.y - low.y) * (j + 0.5) / WALL_SAMPLES
+            params.append(adsk.core.Point2D.create(u, v))
+    ok, normals = evaluator.getNormalsAtParameters(params)
+    return bool(ok) and all(abs(n.z) < WALL_NORMAL_Z for n in normals)
+
+def outer_outline_edges(occurrence):
+    """Edges of the part's outer outline, from the outer loop of its flat base."""
+    body = body_for(occurrence)
+    low, _ = bounds(body)
+    tol = 0.0005 * 2.54
+    base = None
+    for face in body.faces:
+        if face.geometry.objectType != adsk.core.Plane.classType():
+            continue
+        if face_normal(face).z > -0.99999 or abs(face.pointOnFace.z - low.z) > tol:
+            continue
+        if base is None or face.area > base.area:
+            base = face
+    if base is None:
+        raise JobValidationError("The model needs a flat bottom for a single plate setup.")
+    for loop in base.loops:
+        if loop.isOuter:
+            return [loop.edges.item(i) for i in range(loop.edges.count)]
+    raise JobValidationError("Cannot find the outer outline of a plate part.")
+
+
+def _edge_shape(edge):
+    geometry = edge.geometry
+    kind = {
+        adsk.core.Circle3D.classType(): "circle",
+        adsk.core.Arc3D.classType(): "arc",
+    }.get(geometry.objectType)
+    if kind is None:
+        return ("other", None, None)
+    return (kind, (geometry.center.x, geometry.center.y), geometry.radius)
+
+
+def _top_face_openings(face, features):
+    """Sort the inner loops of a top face into round holes and other cutouts."""
+    for loop in face.loops:
+        if loop.isOuter:
+            continue
+        diameter = round_hole_diameter([_edge_shape(e) for e in loop.edges])
+        if diameter is None:
+            features["cutouts"] += 1
+        else:
+            features["holes"].append(diameter)
+
+
 def validate(occurrence, nominal, actual):
     body = body_for(occurrence)
     low, high = bounds(body)
@@ -76,6 +141,7 @@ def validate(occurrence, nominal, actual):
     tol = 0.0005 * 2.54
     base_area = 0
     has_pockets = False
+    features = {"recessed": False, "cutouts": 0, "holes": []}
     for face in body.faces:
         geometry = face.geometry
         if geometry is None:
@@ -87,8 +153,11 @@ def validate(occurrence, nominal, actual):
             if abs(n.z) > 0.99999:
                 if face.loops.count > 1:
                     has_pockets = True
+                    if n.z > 0:
+                        _top_face_openings(face, features)
                 if n.z > 0 and face.pointOnFace.z < high.z - tol:
                     has_pockets = True
+                    features["recessed"] = True
                 if n.z < 0:
                     if abs(face.pointOnFace.z - low.z) > tol:
                         raise JobValidationError(
@@ -106,7 +175,7 @@ def validate(occurrence, nominal, actual):
                 raise JobValidationError(
                     "Side holes and horizontal cylinders are not supported in a single plate setup."
                 )
-        else:
+        elif not is_vertical_wall(face):
             raise JobValidationError(
                 "Freeform, tapered or filleted surfaces require manual CAM review."
             )
@@ -116,6 +185,7 @@ def validate(occurrence, nominal, actual):
         )
     return {
         "has_pockets": has_pockets,
+        "pocket_features": features,
         "thickness": measured,
         "body_count": 1,
         "supported_geometry": "single-sided-2.5d",

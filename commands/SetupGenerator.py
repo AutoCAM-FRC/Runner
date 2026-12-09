@@ -4,7 +4,8 @@ import adsk.fusion
 import adsk.cam
 import os
 from typing import Optional
-from .PlateGeometry import validate
+from .PlateGeometry import validate, outer_outline_edges
+from .PocketBoundary import bound_pockets_by_outlines
 from ..lib.job_safety import JobValidationError, positive, validate_cam_model_bounds
 from .CamGeometry import bounds_signature
 
@@ -120,4 +121,6 @@ def SetupGenerator(
     template = adsk.cam.CreateFromCAMTemplateInput.create()
     template.camTemplate = TemplateFile
     setup.createFromCAMTemplate2(template)
-    cam.generateAllToolpaths(skipValid=False)
+    bound_pockets_by_outlines(
+        list(setup.operations), [outer_outline_edges(occ) for occ in occurances]
+    )
