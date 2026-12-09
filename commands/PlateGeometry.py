@@ -69,6 +69,27 @@ def orient(occurrence):
     occurrence.transform2 = transform
 
 
+def outer_outline_edges(occurrence):
+    """Edges of the part's outer outline, from the outer loop of its flat base."""
+    body = body_for(occurrence)
+    low, _ = bounds(body)
+    tol = 0.0005 * 2.54
+    base = None
+    for face in body.faces:
+        if face.geometry.objectType != adsk.core.Plane.classType():
+            continue
+        if face_normal(face).z > -0.99999 or abs(face.pointOnFace.z - low.z) > tol:
+            continue
+        if base is None or face.area > base.area:
+            base = face
+    if base is None:
+        raise JobValidationError("The model needs a flat bottom for a single plate setup.")
+    for loop in base.loops:
+        if loop.isOuter:
+            return [loop.edges.item(i) for i in range(loop.edges.count)]
+    raise JobValidationError("Cannot find the outer outline of a plate part.")
+
+
 def _edge_shape(edge):
     geometry = edge.geometry
     kind = {
