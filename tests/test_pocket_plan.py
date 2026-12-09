@@ -55,10 +55,6 @@ class PocketPlanTests(unittest.TestCase):
         self.assertIsNone(from_name("2D Contour2 (9)"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FakeParam:
     def __init__(self, value):
         self.value = type("V", (), {"value": value})()
@@ -70,22 +66,47 @@ class FakeOp:
         self.seconds = seconds
         self.isSuppressed = False
         self.isGenerating = False
-        self.hasToolpath = seconds > 0
+        self.has_cut = seconds > 0
+        self.hasToolpath = False
+        self.isToolpathValid = False
         values = {"tool_type": FakeParam(kind), "tool_diameter": FakeParam(diameter)}
         self.tool = type("T", (), {"parameters": type("P", (), {"itemByName": staticmethod(values.get)})()})()
 
 
+class FakeCollection(list):
+    def add(self, item):
+        self.append(item)
+
+
 class FakeCam:
+    """Fusion keeps a toolpath valid until it is regenerated; a rest pocket goes
+    out of date when an operation before it is suppressed or restored."""
+
     def __init__(self, ops):
         self.ops = ops
         self.setups = type("S", (), {"item": lambda _, i: type("Setup", (), {"operations": ops})()})()
         self.timed_with_empty_drill = False
+        self.calls = []
+        for op in ops:
+            setattr(type(op), "isSuppressed", property(
+                lambda o: o.__dict__.get("_s", False), self._suppress))
+
+    def _suppress(self, op, value):
+        if op.__dict__.get("_s", False) != value:
+            for later in self.ops[self.ops.index(op) + 1:]:
+                if later.strategy == "pocket_clearing":
+                    later.isToolpathValid = False
+        op.__dict__["_s"] = value
 
     def generateAllToolpaths(self, skipValid=True):
-        pass
+        raise AssertionError("plate pockets must not be generated all at once")
 
-    def generateToolpath(self, op):
-        pass
+    def generateToolpath(self, target):
+        batch = list(target) if isinstance(target, FakeCollection) else [target]
+        self.calls.append([op.name for op in batch])
+        for op in batch:
+            op.hasToolpath = op.has_cut
+            op.isToolpathValid = True
 
     def getMachiningTime(self, op, feed, rapid, change):
         if any(o.strategy == "drill" and not o.hasToolpath and not o.isSuppressed for o in self.ops):
@@ -97,6 +118,8 @@ class FakeCam:
 class ChoosePocketPlanTests(unittest.TestCase):
     def setUp(self):
         self.plan = load()
+        sys.modules["adsk"].core.ObjectCollection = type(
+            "OC", (), {"create": staticmethod(FakeCollection)})
         sys.modules["adsk"].core.Application = type(
             "A", (), {"get": staticmethod(lambda: type("App", (), {"log": staticmethod(print)})())})
 
@@ -125,3 +148,23 @@ class ChoosePocketPlanTests(unittest.TestCase):
         chosen, _ = self.plan.choose_pocket_plan(FakeCam(ops))
         self.assertEqual(chosen, "single")
         self.assertEqual([o.isSuppressed for o in ops[2:5]], [False, True, True])
+
+    def test_drills_and_contour_generate_once_together(self):
+        cam = FakeCam(self.ops(300))
+        self.plan.choose_pocket_plan(cam)
+        self.assertEqual(cam.calls[0], ["Drill #F", "Drill #9", "2D Contour2"])
+        generated = [name for call in cam.calls for name in call]
+        for name in ("Drill #F", "Drill #9", "2D Contour2"):
+            self.assertEqual(generated.count(name), 1, name)
+
+    def test_each_pocket_generates_alone_and_only_when_out_of_date(self):
+        cam = FakeCam(self.ops(300))
+        self.plan.choose_pocket_plan(cam)
+        pockets = [call for call in cam.calls[1:]]
+        self.assertTrue(all(len(call) == 1 for call in pockets))
+        self.assertEqual([c[0] for c in pockets[:2]], ["Pocket rough (0.244)", "Pocket rest (0.125)"])
+        self.assertEqual(sum(c == ["Pocket 1 (0.125)"] for c in pockets), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

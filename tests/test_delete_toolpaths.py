@@ -105,6 +105,23 @@ class DeleteToolpathsTests(unittest.TestCase):
         with self.assertRaisesRegex(module.JobValidationError, "Contour2"):
             module.DeleteToolpaths(has_pockets=False)
 
+    def test_rough_pass_may_leave_tight_pockets_for_the_rest_pass(self):
+        ops = [Op("Pocket rough (0.244)", "pocket_clearing", warning=RAMP),
+               Op("Pocket rest (0.125)", "pocket_clearing"),
+               Op("2D Contour2", "contour2d")]
+        load(Cam(ops)).DeleteToolpaths(has_pockets=True)
+        self.assertFalse(any(o.isSuppressed for o in ops))
+
+    def test_a_tight_pocket_the_finishing_cutter_cannot_reach_still_fails(self):
+        for name in ("Pocket rest (0.125)", "Pocket 1 (0.125)"):
+            ops = [Op(name, "pocket_clearing", warning=RAMP), Op("2D Contour2", "contour2d")]
+            module = load(Cam(ops))
+            with self.assertRaisesRegex(module.JobValidationError, "too small"):
+                module.DeleteToolpaths(has_pockets=True)
+
+
+RAMP = ("One or more pockets were not machined because they are too small to be "
+        "reached with given ramping constraints!\n")
 
 if __name__ == "__main__":
     unittest.main()

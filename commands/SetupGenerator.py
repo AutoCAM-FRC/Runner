@@ -124,4 +124,3 @@ def SetupGenerator(
     bound_pockets_by_outlines(
         list(setup.operations), [outer_outline_edges(occ) for occ in occurances]
     )
-    cam.generateAllToolpaths(skipValid=False)

@@ -69,6 +69,27 @@ def orient(occurrence):
     occurrence.transform2 = transform
 
 
+
+WALL_SAMPLES = 6  # per parameter direction
+WALL_NORMAL_Z = 1e-4  # a vertical wall's normal has no Z component
+
+
+def is_vertical_wall(face):
+    """A curved side wall swept straight up from a 2D outline (a DXF spline or
+    an irregular profile): every normal on it is horizontal, so a 2.5D contour
+    or pocket cuts it exactly. Tapers, fillets and freeform faces fail."""
+    evaluator = face.evaluator
+    extent = evaluator.parametricRange()
+    low, high = extent.minPoint, extent.maxPoint
+    params = []
+    for i in range(WALL_SAMPLES):
+        for j in range(WALL_SAMPLES):
+            u = low.x + (high.x - low.x) * (i + 0.5) / WALL_SAMPLES
+            v = low.y + (high.y - low.y) * (j + 0.5) / WALL_SAMPLES
+            params.append(adsk.core.Point2D.create(u, v))
+    ok, normals = evaluator.getNormalsAtParameters(params)
+    return bool(ok) and all(abs(n.z) < WALL_NORMAL_Z for n in normals)
+
 def outer_outline_edges(occurrence):
     """Edges of the part's outer outline, from the outer loop of its flat base."""
     body = body_for(occurrence)
@@ -154,7 +175,7 @@ def validate(occurrence, nominal, actual):
                 raise JobValidationError(
                     "Side holes and horizontal cylinders are not supported in a single plate setup."
                 )
-        else:
+        elif not is_vertical_wall(face):
             raise JobValidationError(
                 "Freeform, tapered or filleted surfaces require manual CAM review."
             )

@@ -4,7 +4,7 @@ import time
 import adsk.core
 import adsk.cam
 from ..lib.job_safety import JobValidationError
-from ..workflows.templateTools import POCKET_REST
+from ..workflows.templateTools import POCKET_REST, POCKET_ROUGH
 
 
 def waitForGeneration(setup, waitforcontour=False, timeout=300):
@@ -22,11 +22,19 @@ def waitForGeneration(setup, waitforcontour=False, timeout=300):
 BENIGN_WARNINGS = ("lifting retract height to safe height.",)
 
 
+# A rough pass may skip pockets too tight for its cutter: the rest pass after it
+# clears them with the smallest cutter, and fails the job itself if it cannot.
+LEFT_FOR_REST_PASS = "too small to be reached with given ramping constraints"
+
+
 def real_warning(op):
     """The operation's warning without the notes that need no review."""
-    lines = str(op.warning or "").splitlines()
+    rough = str(op.name).startswith(POCKET_ROUGH)
     return "\n".join(
-        line for line in lines if line.strip() and line.strip().lower() not in BENIGN_WARNINGS
+        line for line in str(op.warning or "").splitlines()
+        if line.strip()
+        and line.strip().lower() not in BENIGN_WARNINGS
+        and not (rough and LEFT_FOR_REST_PASS in line.lower())
     )
 
 

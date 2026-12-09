@@ -16,6 +16,7 @@ TOOL_CHANGE_S = 120
 FEED_SCALE_PERCENT = 100
 RAPID_FEED_CM_PER_MIN = 2540  # 1000 in/min; rapids barely differ between plans
 MIN_SAVING_S = 1
+BATCH_TIMEOUT_S = 900  # every drill and contour on a full sheet
 
 
 def role(name):
@@ -57,20 +58,35 @@ def _activate(operations, plan):
             op.isSuppressed = kind != plan
 
 
-def _generate_in_order(cam, setup):
-    """Regenerate one operation at a time, in setup order. Generating them all
-    at once lets a rest-machining pocket read the earlier operations while they
-    are still regenerating, and Fusion then fails to build the rest material
-    and silently recuts everything."""
+def _out_of_date(op):
+    return not op.isSuppressed and not (op.hasToolpath and op.isToolpathValid)
+
+
+def _generate_independent(cam, setup):
+    """Drills and contours read no rest material, so Fusion may build them all
+    at once, one thread each. They are built once: switching pocket plans
+    never changes them."""
+    batch = adsk.core.ObjectCollection.create()
     for op in setup.operations:
-        if op.isSuppressed:
-            continue
-        cam.generateToolpath(op)
-        waitForGeneration(setup)
+        if role(op.name) is None and _out_of_date(op):
+            batch.add(op)
+    if len(batch):
+        cam.generateToolpath(batch)
+        waitForGeneration(setup, timeout=BATCH_TIMEOUT_S)
+
+
+def _generate_pockets(cam, setup):
+    """Pockets rest-machine from the operations before them, so each waits for
+    the last: generated together, a rest pass reads half-built toolpaths and
+    Fusion silently recuts everything. Up-to-date pockets are left alone."""
+    for op in setup.operations:
+        if role(op.name) is not None and _out_of_date(op):
+            cam.generateToolpath(op)
+            waitForGeneration(setup)
 
 
 def _estimate(cam, setup):
-    _generate_in_order(cam, setup)
+    _generate_pockets(cam, setup)
     ops = []
     for op in setup.operations:
         if op.isSuppressed or not op.hasToolpath:
@@ -80,10 +96,9 @@ def _estimate(cam, setup):
     return plan_seconds(ops)
 
 
-def _suppress_empty_drills(cam, setup):
+def _suppress_empty_drills(setup):
     """Fusion cannot build rest material while a drill that found no holes is
     active, and every pocket would then recut what the drills already cut."""
-    _generate_in_order(cam, setup)
     for op in setup.operations:
         if is_empty_drill(op):
             op.isSuppressed = True
@@ -92,8 +107,14 @@ def _suppress_empty_drills(cam, setup):
 def choose_pocket_plan(cam):
     """Leave only the faster plan active. Returns (chosen plan, seconds by plan)."""
     setup = cam.setups.item(0)
-    _suppress_empty_drills(cam, setup)
     operations = list(setup.operations)
+    # Pockets stay off until the drills are known: a rest pass must never be
+    # built while an empty drill is active.
+    for op in operations:
+        if role(op.name) is not None:
+            op.isSuppressed = True
+    _generate_independent(cam, setup)
+    _suppress_empty_drills(setup)
     if not any(role(op.name) == "split" for op in operations):
         _activate(operations, "single")
         return "single", {"single": _estimate(cam, setup)}

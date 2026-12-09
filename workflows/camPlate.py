@@ -8,6 +8,7 @@ from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.PocketPlan import choose_pocket_plan
+from ..lib.phase_timer import PhaseTimer
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
@@ -38,7 +39,9 @@ def start(data, session):
                 "The approved arrangement is missing or its inputs changed. Arrange this plate again."
             )
         with job_document():
+            timer = PhaseTimer(f"plate {int(payload['plate_id'])} job {int(data['id'])}")
             occurrences, geometry = import_plate(rows, current, labels)
+            timer.mark("import parts")
             placements = layout.get("placements", [])
             if sorted(p["index"] for p in placements) != list(range(len(occurrences))):
                 raise JobValidationError(
@@ -75,6 +78,7 @@ def start(data, session):
                     "Required template tools are missing from the selected libraries."
                 )
             validate_template_tool_reach(patched, current["true_depth"])
+            timer.mark("validate and patch template")
             # Do not allow a selected cutter to violate the approved layout gap.
             drill_diameters = []
             for path in libraries:
@@ -98,23 +102,27 @@ def start(data, session):
                 stock_width=current["width"],
                 template_path=patched,
             )
+            timer.mark("create setup")
             cam = adsk.cam.CAM.cast(
                 adsk.core.Application.get().activeDocument.products.itemByProductType(
                     "CAMProductType"
                 )
             )
             plan, plan_seconds = choose_pocket_plan(cam)
+            timer.mark("generate and choose pocket plan")
             # With every hole drilled, an empty rest-machining pocket is complete.
             DeleteToolpaths(
                 has_pockets=any(
                     needs_pocket(g["pocket_features"], drill_diameters) for g in geometry
                 )
             )
+            timer.mark("check toolpaths")
             name = f"plate_{int(payload['plate_id'])}_job_{int(data['id'])}"
             directory = os.path.join(FINAL_PATH, name)
             if os.path.exists(directory):
                 shutil.rmtree(directory)
             manifest = export(name, payload["machine_id"])
+            timer.mark("post-process NC")
             design = adsk.fusion.Design.cast(
                 adsk.core.Application.get().activeDocument.products.itemByProductType(
                     "DesignProductType"
@@ -126,6 +134,7 @@ def start(data, session):
             if not design.exportManager.execute(options):
                 raise JobValidationError("Could not export the Fusion review document.")
             save_to_drop(f"Plate{int(payload['plate_id'])}Job{int(data['id'])}")
+            timer.mark("review file and drop folder")
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(
@@ -147,6 +156,7 @@ def start(data, session):
                     timeout=60,
                 )
             ensure_completion_response(session, response, "Plate CAM completion")
+            timer.finish()
             shutil.rmtree(directory)
             os.remove(bundle)
     except Exception as error:

@@ -9,6 +9,7 @@ import adsk.core
 import adsk.fusion
 from ..lib.dxf_profile import check_pockets, parse
 from ..lib.job_safety import JobValidationError
+from ..lib.sketch_runs import runs
 
 CM_PER_INCH = 2.54
 MATCH_TOLERANCE_CM = 0.01
@@ -18,17 +19,38 @@ def point(x, y):
     return adsk.core.Point3D.create(x * CM_PER_INCH, y * CM_PER_INCH, 0)
 
 
+def _fit_spline(sketch, pts):
+    fit = adsk.core.ObjectCollection.create()
+    for x, y in pts:
+        fit.add(point(x, y))
+    return sketch.sketchCurves.sketchFittedSplines.add(fit)
+
+
 def draw_loop(sketch, loop):
+    """Draw a closed loop with straight edges as lines and each smooth run of
+    facets as one fitted spline through the same points (see sketch_runs)."""
     if loop.circle:
         cx, cy, r = loop.circle
         sketch.sketchCurves.sketchCircles.addByCenterRadius(point(cx, cy), r * CM_PER_INCH)
         return
+    pieces = runs(loop.points)
+    if pieces[0][0] == "closed":
+        _fit_spline(sketch, pieces[0][1]).isClosed = True
+        return
     lines = sketch.sketchCurves.sketchLines
-    pts = [point(x, y) for x, y in loop.points]
-    first = previous = lines.addByTwoPoints(pts[0], pts[1])
-    for p in pts[2:]:
-        previous = lines.addByTwoPoints(previous.endSketchPoint, p)
-    lines.addByTwoPoints(previous.endSketchPoint, first.startSketchPoint)
+    first_start = previous_end = None
+    for kind, pts in pieces:
+        if kind == "line":
+            start = previous_end if previous_end is not None else point(*pts[0])
+            curve = lines.addByTwoPoints(start, point(*pts[1]))
+        else:
+            curve = _fit_spline(sketch, pts)
+            if previous_end is not None:
+                previous_end.merge(curve.startSketchPoint)
+        if first_start is None:
+            first_start = curve.startSketchPoint
+        previous_end = curve.endSketchPoint
+    first_start.merge(previous_end)
 
 
 def draw(sketch, loops):
