@@ -10,12 +10,13 @@ from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
-from ..lib.job_safety import JobValidationError, fingerprint
+from ..lib.job_safety import JobValidationError, fingerprint, needs_pocket
 from .safety import job_document, plate_inputs, import_plate, tooling
 from .templateTools import (
     patch_cam_template_with_tool_libraries,
     _tool_diameter,
     _is_endmill_tool,
+    _is_drill_tool,
     validate_template_tool_reach,
 )
 from .job_status import ensure_completion_response, send_job_error
@@ -73,10 +74,13 @@ def start(data, session):
                 )
             validate_template_tool_reach(patched, current["true_depth"])
             # Do not allow a selected cutter to violate the approved layout gap.
+            drill_diameters = []
             for path in libraries:
                 with open(path, encoding="utf8") as stream:
                     library = json.load(stream)
                 for tool in library.get("data", []):
+                    if tool.get("guid") in guids and _is_drill_tool(tool):
+                        drill_diameters.append(_tool_diameter(tool))
                     if tool.get("guid") in guids and _is_endmill_tool(tool):
                         diameter = _tool_diameter(tool)
                         if diameter <= 0 or diameter + 0.01 > layout["spacing"] + 1e-8:
@@ -92,7 +96,12 @@ def start(data, session):
                 stock_width=current["width"],
                 template_path=patched,
             )
-            DeleteToolpaths(has_pockets=any(g["has_pockets"] for g in geometry))
+            # With every hole drilled, an empty rest-machining pocket is complete.
+            DeleteToolpaths(
+                has_pockets=any(
+                    needs_pocket(g["pocket_features"], drill_diameters) for g in geometry
+                )
+            )
             name = f"plate_{int(payload['plate_id'])}_job_{int(data['id'])}"
             directory = os.path.join(FINAL_PATH, name)
             if os.path.exists(directory):

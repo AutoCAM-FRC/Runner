@@ -17,6 +17,37 @@ s = module("safety", "lib/job_safety.py")
 tools = module("template_tools", "workflows/templateTools.py")
 
 
+class PocketNeedTests(unittest.TestCase):
+    def test_holes_every_drill_matches_need_no_pocket(self):
+        features = {"recessed": False, "cutouts": 0, "holes": [0.196, 0.136, 0.1975]}
+        self.assertFalse(s.needs_pocket(features, [0.196, 0.136]))
+
+    def test_a_hole_no_drill_matches_needs_the_pocket(self):
+        features = {"recessed": False, "cutouts": 0, "holes": [0.196, 0.25]}
+        self.assertTrue(s.needs_pocket(features, [0.196, 0.136]))
+        self.assertTrue(s.needs_pocket(features, []))
+
+    def test_recesses_and_cutouts_always_need_the_pocket(self):
+        self.assertTrue(s.needs_pocket({"recessed": True, "cutouts": 0, "holes": []}, [0.196]))
+        self.assertTrue(s.needs_pocket({"recessed": False, "cutouts": 1, "holes": []}, [0.196]))
+
+    def test_plain_outline_needs_no_pocket(self):
+        self.assertFalse(s.needs_pocket({"recessed": False, "cutouts": 0, "holes": []}, []))
+
+    def test_round_hole_from_one_circle_or_split_arcs(self):
+        circle = [("circle", (1.0, 2.0), 0.249)]
+        arcs = [("arc", (1.0, 2.0), 0.249), ("arc", (1.0, 2.0), 0.249)]
+        self.assertAlmostEqual(s.round_hole_diameter(circle), 0.498 / 2.54)
+        self.assertAlmostEqual(s.round_hole_diameter(arcs), 0.498 / 2.54)
+
+    def test_slots_and_mixed_loops_are_not_round_holes(self):
+        slot = [("arc", (0.0, 0.0), 0.2), ("line", None, None), ("arc", (1.0, 0.0), 0.2), ("line", None, None)]
+        offset = [("arc", (0.0, 0.0), 0.2), ("arc", (0.5, 0.0), 0.2)]
+        self.assertIsNone(s.round_hole_diameter(slot))
+        self.assertIsNone(s.round_hole_diameter(offset))
+        self.assertIsNone(s.round_hole_diameter([]))
+
+
 class SafetyTests(unittest.TestCase):
     def test_cam_positions_must_match_approved_geometry(self):
         approved = [(41.27, 1.27, 0, 55.56, 25.72, 0.3175)]

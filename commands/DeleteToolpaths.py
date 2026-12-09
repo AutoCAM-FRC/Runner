@@ -19,15 +19,18 @@ def waitForGeneration(setup, waitforcontour=False, timeout=300):
 
 def _optional_and_empty(op, has_pockets):
     """Operations that may be dropped: the helper, drills with no matching
-    holes, and pockets on plates with no pockets. Any other failed operation
-    may be missing machining and must never disappear."""
+    holes, and pockets on plates with nothing left for them (no pockets, and
+    every hole matched by a drill). Any other failed operation may be missing
+    machining and must never disappear."""
     if op.name == "Suppress":
         return True
     warning = str(op.warning or "").lower()
     if op.strategy == "drill" and not op.error and "no holes to drill" in warning:
         return True
+    # Fusion reports an empty pocket as an error or a warning.
+    message = warning + str(op.error or "").lower()
     return (not has_pockets and op.strategy in ("pocket_new", "pocket_clearing")
-            and "empty" in warning)
+            and "empty" in message)
 
 
 def DeleteToolpaths(*, has_pockets=True):
@@ -52,6 +55,11 @@ def DeleteToolpaths(*, has_pockets=True):
         waitForGeneration(setup, True)
         for op in list(setup.operations):
             if op.isSuppressed:
+                continue
+            # A rest-machining pocket only goes empty once the drills before it
+            # are final, which can be after the regeneration above.
+            if _optional_and_empty(op, has_pockets):
+                op.isSuppressed = True
                 continue
             warning = str(op.warning or "")
             error = str(op.error or "")
