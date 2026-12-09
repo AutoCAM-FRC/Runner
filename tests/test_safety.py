@@ -310,6 +310,56 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(params["useRestMachining"], "false")
 
 
+    def test_plate_pocket_offers_a_rough_and_rest_split(self):
+        """With a larger end mill available the plate gets both pocket plans: the
+        smallest cutter alone, or the contour's cutter roughing and the smallest
+        cutter clearing only what it left."""
+        import tempfile, json, xml.etree.ElementTree as ET
+
+        def mill(guid, diameter):
+            return {"guid": guid, "description": "Polycarb " + guid, "type": "flat end mill",
+                    "unit": "inches", "geometry": {"DC": diameter, "LCF": 0.5, "OAL": 2},
+                    "start-values": {"presets": [{"guid": "p" + guid, "name": "Polycarb",
+                                                  "n": 18000, "v_f": 50, "v_f_plunge": 15,
+                                                  "stepdown": 0.1}]}}
+
+        ns = {"n": tools._TEMPLATE_NS}
+
+        def pockets(library, **options):
+            with tempfile.TemporaryDirectory() as folder:
+                path = pathlib.Path(folder) / "tools.json"
+                path.write_text(json.dumps({"data": library}))
+                output = pathlib.Path(folder) / "patched.xml"
+                tools.patch_cam_template_with_tool_libraries(
+                    str(ROOT / "templates" / "Plates.f3dhsm-template"), str(output),
+                    [str(path)], material_name="Polycarb", **options)
+                result = []
+                for t in ET.parse(output).getroot():
+                    if t.get("strategy") not in ("pocket_new", "drill"):
+                        continue
+                    params = {p.get("name"): p.get("expression") for p in t.findall("n:parameter", ns)}
+                    result.append((t.get("description"), t.find("n:tool", ns).get("guid"),
+                                   params.get("useRestMachining") if t.get("strategy") == "pocket_new" else None))
+                return result
+
+        drill = {"guid": "d9", "description": "Drill #9", "type": "drill", "unit": "inches",
+                 "geometry": {"DC": 0.196, "LCF": 1, "OAL": 2},
+                 "start-values": {"presets": [{"guid": "pd", "name": "Default preset", "n": 3000,
+                                               "v_f": 10, "v_f_plunge": 10}]}}
+        both = [mill("small", 0.125), mill("mid", 0.157), mill("large", 0.244), drill]
+        split = pockets(both, pocket_plans=True)
+        # Drills run first and every pocket skips what they cut; the rest pass
+        # also skips what the rough pass cut.
+        self.assertEqual([(d.split(" (")[0], g, r) for d, g, r in split], [
+            ("Drill #9", "d9", None),
+            (tools.POCKET_SINGLE, "small", "true"),
+            (tools.POCKET_ROUGH, "large", "true"),
+            (tools.POCKET_REST, "small", "true"),
+        ])
+        self.assertEqual(len([p for p in pockets(both) if p[0].startswith("Pocket")]), 1)
+        self.assertEqual(len(pockets([mill("small", 0.125)], pocket_plans=True)), 1)
+
+
 class ExportTests(unittest.TestCase):
     def exporter(self, folder, fail=False, write=True):
         import sys, types
@@ -441,6 +491,18 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 exporter.export("job", 1)
             self.assertEqual(names, [])
+
+    def test_retract_note_alone_does_not_block_export(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            exporter, names, operations = self.exporter(folder)
+            operations[0].warning = "Lifting retract height to safe height.\n"
+            exporter.export("job", 1)
+            self.assertEqual(len(names), 2)
+            operations[1].warning = "Gouge detected.\n"
+            with self.assertRaises(ValueError):
+                exporter.export("job2", 1)
 
 
 class PollingTests(unittest.TestCase):

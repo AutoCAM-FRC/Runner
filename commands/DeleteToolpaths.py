@@ -4,6 +4,7 @@ import time
 import adsk.core
 import adsk.cam
 from ..lib.job_safety import JobValidationError
+from ..workflows.templateTools import POCKET_REST
 
 
 def waitForGeneration(setup, waitforcontour=False, timeout=300):
@@ -17,6 +18,23 @@ def waitForGeneration(setup, waitforcontour=False, timeout=300):
         time.sleep(0.1)
 
 
+# Notes Fusion attaches to a valid toolpath that need no review.
+BENIGN_WARNINGS = ("lifting retract height to safe height.",)
+
+
+def real_warning(op):
+    """The operation's warning without the notes that need no review."""
+    lines = str(op.warning or "").splitlines()
+    return "\n".join(
+        line for line in lines if line.strip() and line.strip().lower() not in BENIGN_WARNINGS
+    )
+
+
+def is_empty_drill(op):
+    warning = str(op.warning or "").lower()
+    return op.strategy == "drill" and not op.error and "no holes to drill" in warning
+
+
 def _optional_and_empty(op, has_pockets):
     """Operations that may be dropped: the helper, drills with no matching
     holes, and pockets on plates with nothing left for them (no pockets, and
@@ -24,11 +42,14 @@ def _optional_and_empty(op, has_pockets):
     machining and must never disappear."""
     if op.name == "Suppress":
         return True
-    warning = str(op.warning or "").lower()
-    if op.strategy == "drill" and not op.error and "no holes to drill" in warning:
+    if is_empty_drill(op):
         return True
+    warning = str(op.warning or "").lower()
     # Fusion reports an empty pocket as an error or a warning.
     message = warning + str(op.error or "").lower()
+    if op.name.startswith(POCKET_REST) and "empty" in message:
+        # The rough pass before it already reached everything.
+        return True
     return (not has_pockets and op.strategy in ("pocket_new", "pocket_clearing")
             and "empty" in message)
 
@@ -47,8 +68,8 @@ def DeleteToolpaths(*, has_pockets=True):
                 op.isSuppressed = True
                 suppressed += 1
     if suppressed:
-        # Pockets rest-machine after the drills; suppressing an empty drill
-        # leaves them out of date, so regenerate whatever is no longer valid.
+        # Rest-machining operations after a suppressed one are now out of date,
+        # so regenerate whatever is no longer valid.
         cam.generateAllToolpaths(skipValid=True)
     count = 0
     for setup in cam.setups:
@@ -61,7 +82,7 @@ def DeleteToolpaths(*, has_pockets=True):
             if _optional_and_empty(op, has_pockets):
                 op.isSuppressed = True
                 continue
-            warning = str(op.warning or "")
+            warning = real_warning(op)
             error = str(op.error or "")
             if (
                 not op.isToolpathValid

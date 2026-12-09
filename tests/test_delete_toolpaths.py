@@ -45,8 +45,10 @@ def load(cam):
     pkg = types.ModuleType("addin"); pkg.__path__ = [str(ROOT)]
     lib = types.ModuleType("addin.lib"); lib.__path__ = [str(ROOT / "lib")]
     commands = types.ModuleType("addin.commands"); commands.__path__ = [str(ROOT / "commands")]
+    workflows = types.ModuleType("addin.workflows"); workflows.__path__ = [str(ROOT / "workflows")]
     sys.modules.update({"adsk": adsk, "adsk.core": adsk.core, "adsk.cam": adsk.cam,
-                        "addin": pkg, "addin.lib": lib, "addin.commands": commands})
+                        "addin": pkg, "addin.lib": lib, "addin.commands": commands,
+                        "addin.workflows": workflows})
     spec = importlib.util.spec_from_file_location(
         "addin.commands.DeleteToolpaths", ROOT / "commands" / "DeleteToolpaths.py")
     module = importlib.util.module_from_spec(spec)
@@ -75,6 +77,26 @@ class DeleteToolpathsTests(unittest.TestCase):
         module = load(Cam(self.ops()))
         with self.assertRaisesRegex(module.JobValidationError, "Pocket 1"):
             module.DeleteToolpaths(has_pockets=True)
+
+    def test_empty_rest_pass_is_dropped_when_the_rough_pass_reached_everything(self):
+        ops = [Op("Pocket rough (0.244)", "pocket_clearing"),
+               Op("Pocket rest (0.125)", "pocket_clearing", after_regen=EMPTY),
+               Op("2D Contour2", "contour2d")]
+        ops[1].warning, ops[1].hasToolpath = EMPTY[1], False
+        load(Cam(ops)).DeleteToolpaths(has_pockets=True)
+        self.assertEqual([o.name for o in ops if o.isSuppressed], ["Pocket rest (0.125)"])
+
+    def test_retract_height_note_is_not_a_failure(self):
+        ops = self.ops()
+        ops[3].warning = "Lifting retract height to safe height.\n"
+        load(Cam(ops)).DeleteToolpaths(has_pockets=False)
+
+    def test_retract_note_does_not_hide_a_real_warning(self):
+        ops = self.ops()
+        ops[3].warning = "Lifting retract height to safe height.\nGouge detected.\n"
+        module = load(Cam(ops))
+        with self.assertRaisesRegex(module.JobValidationError, "Gouge"):
+            module.DeleteToolpaths(has_pockets=False)
 
     def test_empty_contour_is_never_dropped(self):
         ops = self.ops()

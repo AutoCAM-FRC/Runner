@@ -7,6 +7,7 @@ import adsk.fusion
 from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
+from ..commands.PocketPlan import choose_pocket_plan
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
@@ -67,6 +68,7 @@ def start(data, session):
                 libraries,
                 material_name=current["material"],
                 filter_guids=guids,
+                pocket_plans=True,
             )
             if info["missing"]:
                 raise JobValidationError(
@@ -96,6 +98,12 @@ def start(data, session):
                 stock_width=current["width"],
                 template_path=patched,
             )
+            cam = adsk.cam.CAM.cast(
+                adsk.core.Application.get().activeDocument.products.itemByProductType(
+                    "CAMProductType"
+                )
+            )
+            plan, plan_seconds = choose_pocket_plan(cam)
             # With every hole drilled, an empty rest-machining pocket is complete.
             DeleteToolpaths(
                 has_pockets=any(
@@ -129,6 +137,7 @@ def start(data, session):
                                 {
                                     "review_required": True,
                                     "program_count": len(manifest),
+                                    "total_machining_time": round(plan_seconds[plan]),
                                 }
                             ),
                             "application/json",
