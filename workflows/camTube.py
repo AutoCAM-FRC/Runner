@@ -9,6 +9,7 @@ from ..commands.PlateGeometry import body_for
 from ..commands.HandleTube import handleTube
 from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.NewNCProgram import export
+from ..commands.SaveToDrop import save_to_drop
 from ..lib.job_safety import JobValidationError
 from .safety import get_json, download, job_document, tooling
 from .templateTools import patch_cam_template_with_tool_libraries
@@ -70,6 +71,7 @@ def start(data, session):
             )
             if not design.exportManager.execute(options):
                 raise JobValidationError("Could not export the Fusion review document.")
+            save_to_drop(f"Tube{int(payload['box_tube_id'])}Job{int(data['id'])}")
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(

@@ -8,6 +8,7 @@ from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.NewNCProgram import export
+from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
 from ..lib.job_safety import JobValidationError, fingerprint
 from .safety import job_document, plate_inputs, import_plate, tooling
@@ -107,6 +108,7 @@ def start(data, session):
             )
             if not design.exportManager.execute(options):
                 raise JobValidationError("Could not export the Fusion review document.")
+            save_to_drop(f"Plate{int(payload['plate_id'])}Job{int(data['id'])}")
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(
