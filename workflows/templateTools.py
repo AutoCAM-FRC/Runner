@@ -128,33 +128,55 @@ def _matches_material(text, aliases):
     )
 
 
+# Words that tie a tool to one material. "Plastic" is deliberately absent: it
+# names no particular material, so such a tool is trusted to its library.
+MATERIAL_WORDS = (
+    "aluminum", "aluminium", "alum", "6061", "5052", "7075",
+    "polycarb", "polycarbonate", "mdf", "acrylic", "pmma",
+    "wood", "plywood", "delrin", "acetal", "hdpe", "uhmw",
+)
+
+
+def _names_other_material(text, aliases):
+    """True when a tool or preset name says it is for some other material."""
+    text = (text or "").lower()
+    if not text or _matches_material(text, aliases):
+        return False
+    return _matches_material(text, list(MATERIAL_WORDS))
+
+
 def _choose_preset(tool: dict, material_name: Optional[str]) -> Optional[dict]:
+    """The tool's cutting preset for this material.
+
+    A preset named for the material wins. Otherwise the team's library is
+    trusted: it was chosen for this machine and material, so Fusion's generic
+    "Default preset" (or a tool's only preset, if it names no other material)
+    is used. A tool whose own name says another material is refused, because
+    that is a contradiction in the setup rather than a choice.
+    """
     presets = tool.get("start-values", {}).get("presets", [])
     if not isinstance(presets, list) or not presets:
         raise ValueError(f"Tool has no approved cutting presets for {material_name!r}.")
-
+    name = tool.get("description") or tool.get("guid")
     aliases = _material_aliases(material_name or "")
-    if aliases:
-        for preset in presets:
-            preset_name = str(preset.get("name") or "").lower()
-            if _matches_material(preset_name, aliases):
-                return preset
 
-    only_default = (
-        len(presets) == 1
-        and str(presets[0].get("name") or "").strip().lower() == "default preset"
-    )
-    # A drill preset is only spindle speed and plunge feed, and libraries are
-    # already chosen per material and machine, so a lone default is accepted.
-    if only_default and _is_drill_tool(tool):
-        return presets[0]
-    # Other tools may have Fusion's single generic-named preset only when the
-    # tool description explicitly identifies the requested material.
-    description = str(tool.get("description") or "").lower()
-    if only_default and _matches_material(description, aliases):
+    for preset in presets:
+        if aliases and _matches_material(str(preset.get("name") or "").lower(), aliases):
+            return preset
+
+    if _names_other_material(tool.get("description"), aliases):
+        raise ValueError(
+            f"Tool {name!r} is named for another material, not {material_name!r}. "
+            "Pick a tool for this material, or add a preset named for it."
+        )
+    defaults = [p for p in presets if str(p.get("name") or "").strip().lower() == "default preset"]
+    if defaults:
+        return defaults[0]
+    if len(presets) == 1 and not _names_other_material(presets[0].get("name"), aliases):
         return presets[0]
     raise ValueError(
-        f"Tool {tool.get('description') or tool.get('guid')!r} has no approved cutting preset for material {material_name!r}. Name the material preset explicitly in the library."
+        f"Tool {name!r} only has presets for other materials, not {material_name!r}. "
+        "Add a preset named for the material, or a Default preset."
     )
 
 
