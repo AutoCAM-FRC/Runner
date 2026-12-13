@@ -307,6 +307,9 @@ def _startup_key_gate(
     return api_key
 
 
+REFIRE_S = 10  # seconds between nudges for a job Fusion has not started
+
+
 def _poll_server(session: requests.Session) -> Optional[dict]:
     """Ask one server for a job. Returns the job, or None when it has nothing queued."""
     response = session.post(f"{session.base_url}/api/jobs/request", timeout=30)
@@ -322,11 +325,21 @@ def _poll_server(session: requests.Session) -> Optional[dict]:
 
 
 def handleServer(temp_dir: str, stop_event: threading.Event, server_sessions: List[requests.Session]):
+    last_fired = time.monotonic()
     while not stop_event.is_set():
         try:
             if stop_event.wait(5):
                 break
-            if _job_processing.is_set() or not _job_queue.empty():
+            if _job_processing.is_set():
+                stop_event.wait(0.2)
+                continue
+            if not _job_queue.empty():
+                # Fusion drops custom events fired while it is still starting
+                # up, which would leave a claimed job queued forever and the
+                # runner silent. Keep nudging the main thread until it starts.
+                if time.monotonic() - last_fired >= REFIRE_S:
+                    _fire_job_queue_event()
+                    last_fired = time.monotonic()
                 stop_event.wait(0.2)
                 continue
             # Highest-priority server first; one server being down must not block the rest.
@@ -342,6 +355,7 @@ def handleServer(temp_dir: str, stop_event: threading.Event, server_sessions: Li
                     continue
                 _job_queue.put((job, session))
                 _fire_job_queue_event()
+                last_fired = time.monotonic()
                 break
             stop_event.wait(0.5)
         except Exception:

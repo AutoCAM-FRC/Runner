@@ -7,14 +7,18 @@ import adsk.fusion
 from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
+from ..commands.PocketPlan import choose_pocket_plan
+from ..lib.phase_timer import PhaseTimer
 from ..commands.NewNCProgram import export
+from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
-from ..lib.job_safety import JobValidationError, fingerprint
+from ..lib.job_safety import JobValidationError, fingerprint, needs_pocket
 from .safety import job_document, plate_inputs, import_plate, tooling
 from .templateTools import (
     patch_cam_template_with_tool_libraries,
     _tool_diameter,
     _is_endmill_tool,
+    _is_drill_tool,
     validate_template_tool_reach,
 )
 from .job_status import ensure_completion_response, send_job_error
@@ -35,7 +39,9 @@ def start(data, session):
                 "The approved arrangement is missing or its inputs changed. Arrange this plate again."
             )
         with job_document():
+            timer = PhaseTimer(f"plate {int(payload['plate_id'])} job {int(data['id'])}")
             occurrences, geometry = import_plate(rows, current, labels)
+            timer.mark("import parts")
             placements = layout.get("placements", [])
             if sorted(p["index"] for p in placements) != list(range(len(occurrences))):
                 raise JobValidationError(
@@ -65,17 +71,22 @@ def start(data, session):
                 libraries,
                 material_name=current["material"],
                 filter_guids=guids,
+                pocket_plans=True,
             )
             if info["missing"]:
                 raise JobValidationError(
                     "Required template tools are missing from the selected libraries."
                 )
             validate_template_tool_reach(patched, current["true_depth"])
+            timer.mark("validate and patch template")
             # Do not allow a selected cutter to violate the approved layout gap.
+            drill_diameters = []
             for path in libraries:
                 with open(path, encoding="utf8") as stream:
                     library = json.load(stream)
                 for tool in library.get("data", []):
+                    if tool.get("guid") in guids and _is_drill_tool(tool):
+                        drill_diameters.append(_tool_diameter(tool))
                     if tool.get("guid") in guids and _is_endmill_tool(tool):
                         diameter = _tool_diameter(tool)
                         if diameter <= 0 or diameter + 0.01 > layout["spacing"] + 1e-8:
@@ -91,12 +102,27 @@ def start(data, session):
                 stock_width=current["width"],
                 template_path=patched,
             )
-            DeleteToolpaths(has_pockets=any(g["has_pockets"] for g in geometry))
+            timer.mark("create setup")
+            cam = adsk.cam.CAM.cast(
+                adsk.core.Application.get().activeDocument.products.itemByProductType(
+                    "CAMProductType"
+                )
+            )
+            plan, plan_seconds = choose_pocket_plan(cam)
+            timer.mark("generate and choose pocket plan")
+            # With every hole drilled, an empty rest-machining pocket is complete.
+            DeleteToolpaths(
+                has_pockets=any(
+                    needs_pocket(g["pocket_features"], drill_diameters) for g in geometry
+                )
+            )
+            timer.mark("check toolpaths")
             name = f"plate_{int(payload['plate_id'])}_job_{int(data['id'])}"
             directory = os.path.join(FINAL_PATH, name)
             if os.path.exists(directory):
                 shutil.rmtree(directory)
             manifest = export(name, payload["machine_id"])
+            timer.mark("post-process NC")
             design = adsk.fusion.Design.cast(
                 adsk.core.Application.get().activeDocument.products.itemByProductType(
                     "DesignProductType"
@@ -107,6 +133,8 @@ def start(data, session):
             )
             if not design.exportManager.execute(options):
                 raise JobValidationError("Could not export the Fusion review document.")
+            save_to_drop(f"Plate{int(payload['plate_id'])}Job{int(data['id'])}")
+            timer.mark("review file and drop folder")
             bundle = shutil.make_archive(directory, "zip", directory)
             with open(bundle, "rb") as stream:
                 response = session.post(
@@ -118,6 +146,7 @@ def start(data, session):
                                 {
                                     "review_required": True,
                                     "program_count": len(manifest),
+                                    "total_machining_time": round(plan_seconds[plan]),
                                 }
                             ),
                             "application/json",
@@ -127,6 +156,7 @@ def start(data, session):
                     timeout=60,
                 )
             ensure_completion_response(session, response, "Plate CAM completion")
+            timer.finish()
             shutil.rmtree(directory)
             os.remove(bundle)
     except Exception as error:

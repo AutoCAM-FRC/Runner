@@ -8,6 +8,7 @@ import adsk.core
 import adsk.cam
 from ..config import TOOLS_PATH, FINAL_PATH
 from ..lib.job_safety import JobValidationError
+from .DeleteToolpaths import real_warning
 
 
 def export(name, machine):
@@ -34,7 +35,7 @@ def export(name, machine):
                 or not operation.hasToolpath
                 or operation.hasError
                 or str(operation.error or "")
-                or str(operation.warning or "")
+                or real_warning(operation)
             ):
                 raise JobValidationError(
                     f"Cannot export unverified operation {operation.name!r}."

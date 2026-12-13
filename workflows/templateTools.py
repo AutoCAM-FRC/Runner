@@ -7,6 +7,13 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable, Iterable, Optional, Tuple
 
 _TEMPLATE_NS = "http://www.hsmworks.com/namespace/hsmworks/document/template"
+
+# Plate pocket plans, told apart at CAM time by operation name: the smallest
+# cutter alone, or the contour's cutter roughing and the smallest cutter
+# clearing only the corners and features it could not reach.
+POCKET_SINGLE = "Pocket 1"
+POCKET_ROUGH = "Pocket rough"
+POCKET_REST = "Pocket rest"
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.\d+|\d+|\.\d+)(?:[eE][-+]?\d+)?")
 
 
@@ -750,7 +757,10 @@ def patch_cam_template_with_tool_libraries(
     *,
     material_name: Optional[str] = None,
     filter_guids: Optional[set[str]] = None,
+    pocket_plans: bool = False,
 ) -> dict:
+    """pocket_plans adds the rough-and-rest pocket next to the single-cutter one
+    when a larger end mill is selected; the caller keeps the faster plan."""
     if not tool_library_paths:
         raise ValueError("tool_library_paths must not be empty")
 
@@ -821,16 +831,25 @@ def patch_cam_template_with_tool_libraries(
             replaced += len(clones)
 
     if pocket_template is not None and endmill_candidates:
-        # One smallest cutter covers the holes and pockets. When the plate has
-        # drill operations they run first, and the pocket machines only the rest
-        # material: holes too small for the end mill's ramp are left to the
-        # drills, and any hole no drill cut is still reported as unreachable.
+        # The smallest cutter can reach every hole and pocket; holes too small
+        # for its ramp are left to the drills, and any hole no drill takes is
+        # still reported as unreachable. With pocket_plans, a rough pass with
+        # the contour's (largest) cutter plus a smallest-cutter rest pass is
+        # offered as the alternative, and the caller keeps the faster plan.
         drills_first = drill_template is not None
-        sorted_endmills = [
-            min(endmill_candidates, key=lambda entry: entry[2] or float("inf"))
-        ]
+        smallest = min(endmill_candidates, key=lambda entry: entry[2] or float("inf"))
+        plans = [(POCKET_SINGLE, smallest[0], smallest[1], drills_first)]
+        if (
+            pocket_plans
+            and largest_endmill
+            and (_tool_diameter(largest_endmill[0]) or 0) > (smallest[2] or 0) + 1e-6
+        ):
+            plans += [
+                (POCKET_ROUGH, largest_endmill[0], largest_endmill[1], drills_first),
+                (POCKET_REST, smallest[0], smallest[1], True),
+            ]
         clones: list[ET.Element] = []
-        for index, (tool, idx, _) in enumerate(sorted_endmills):
+        for name, tool, idx, rest in plans:
             clone = _clone_template(pocket_template)
             tool_elem = clone.find(_q("tool"))
             if tool_elem is None:
@@ -842,8 +861,8 @@ def patch_cam_template_with_tool_libraries(
                 tool_library_version=idx.get("version"),
                 material_name=material_name,
             )
-            _set_rest_machining(clone, enabled=drills_first)
-            clone.set("description", f"Pocket {index + 1} ({_tool_display_name(tool)})")
+            _set_rest_machining(clone, enabled=rest)
+            clone.set("description", f"{name} ({_tool_display_name(tool)})")
             clones.append(clone)
             handled_templates.add(id(clone))
         if clones:

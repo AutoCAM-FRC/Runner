@@ -214,3 +214,33 @@ def part_kind(content):
     raise JobValidationError(
         "Part file is neither a STEP solid nor a DXF outline. Upload a .step/.stp or .dxf file."
     )
+
+
+# A drill operation takes holes within this many inches of its own diameter.
+DRILL_MATCH_IN = 0.003
+_SAME_CM = 1e-4
+
+
+def round_hole_diameter(edges):
+    """Diameter in inches of a loop made only of circles/arcs sharing one
+    centre and radius, else None. Each edge is (kind, (x, y) cm, radius cm)."""
+    if not edges or any(kind not in ("circle", "arc") for kind, _, _ in edges):
+        return None
+    _, (cx, cy), radius = edges[0]
+    for _, (x, y), r in edges[1:]:
+        if abs(x - cx) > _SAME_CM or abs(y - cy) > _SAME_CM or abs(r - radius) > _SAME_CM:
+            return None
+    return 2 * radius / 2.54
+
+
+def needs_pocket(features, drill_diameters):
+    """Whether the pocket must cut something on this part. Drills run first and
+    the pocket only rest-machines, so a part whose holes all match a selected
+    drill leaves the pocket empty, and that is complete. Recesses, non-round
+    cutouts and holes no drill takes must come out of the pocket."""
+    if features.get("recessed") or features.get("cutouts"):
+        return True
+    return any(
+        not any(abs(hole - drill) <= DRILL_MATCH_IN + 1e-6 for drill in drill_diameters)
+        for hole in features.get("holes", ())
+    )
