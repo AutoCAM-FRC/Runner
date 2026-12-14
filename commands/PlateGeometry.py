@@ -3,7 +3,12 @@
 import math
 import adsk.core
 import adsk.fusion
-from ..lib.job_safety import JobValidationError, check_thickness, round_hole_diameter
+from ..lib.job_safety import (
+    JobValidationError,
+    check_thickness,
+    round_hole_diameter,
+    true_shape_conflicts,
+)
 
 
 def body_for(occurrence):
@@ -92,6 +97,12 @@ def is_vertical_wall(face):
 
 def outer_outline_edges(occurrence):
     """Edges of the part's outer outline, from the outer loop of its flat base."""
+    loop = outer_outline_loop(occurrence)
+    return [loop.edges.item(i) for i in range(loop.edges.count)]
+
+
+def outer_outline_loop(occurrence):
+    """The outer loop of the part's flat base."""
     body = body_for(occurrence)
     low, _ = bounds(body)
     tol = 0.0005 * 2.54
@@ -107,7 +118,7 @@ def outer_outline_edges(occurrence):
         raise JobValidationError("The model needs a flat bottom for a single plate setup.")
     for loop in base.loops:
         if loop.isOuter:
-            return [loop.edges.item(i) for i in range(loop.edges.count)]
+            return loop
     raise JobValidationError("Cannot find the outer outline of a plate part.")
 
 
@@ -220,3 +231,70 @@ def validate_layout(occurrences, length, width, spacing):
                     "Part clearance is smaller than the approved cutter gap. Arrange again."
                 )
         boxes.append((low.copy(), high.copy()))
+
+
+# Chords used to trace outlines for the true-shape check stay this close to
+# the real edge (cm, about 0.0002 in); the check allows for it.
+OUTLINE_STROKE_CM = 0.0005
+
+
+def outline_ring(occurrence, tolerance_cm=OUTLINE_STROKE_CM):
+    """The part's outer outline as one closed ring of (x, y) points in inches,
+    in model coordinates, traced with chords within tolerance_cm of the edge."""
+    loop = outer_outline_loop(occurrence)
+    points = []
+    same = lambda a, b: abs(a[0] - b[0]) < 1e-7 and abs(a[1] - b[1]) < 1e-7
+    for i in range(loop.coEdges.count):
+        co_edge = loop.coEdges.item(i)
+        evaluator = co_edge.edge.evaluator
+        ok, start, end = evaluator.getParameterExtents()
+        if ok:
+            ok, strokes = evaluator.getStrokes(start, end, tolerance_cm)
+        if not ok or not strokes:
+            raise JobValidationError("Cannot trace the outline of a plate part.")
+        run = [(p.x / 2.54, p.y / 2.54) for p in strokes]
+        if co_edge.isOpposedToEdge:
+            run.reverse()
+        if points and same(points[-1], run[0]):
+            run = run[1:]
+        points.extend(run)
+    if len(points) > 1 and same(points[0], points[-1]):
+        points.pop()
+    if len(points) < 3:
+        raise JobValidationError("Cannot trace the outline of a plate part.")
+    return points
+
+
+def check_frame(occurrences, length, width, frame):
+    """Every part's bounding box inside the plate, `frame` in from each edge."""
+    margin = frame * 2.54
+    for occ in occurrences:
+        low, high = bounds(body_for(occ))
+        if (
+            low.x < 40 + margin - 1e-6
+            or low.y < margin - 1e-6
+            or high.x > 40 + (length - frame) * 2.54 + 1e-6
+            or high.y > (width - frame) * 2.54 + 1e-6
+        ):
+            raise JobValidationError(
+                "A part lies outside the approved plate margins. Arrange again."
+            )
+
+
+def validate_true_shape_layout(occurrences, length, width, spacing, frame, names=None):
+    """Check a layout by the parts' real outlines rather than their boxes."""
+    check_frame(occurrences, length, width, frame)
+    rings = [outline_ring(occ) for occ in occurrences]
+    conflicts = true_shape_conflicts(rings, spacing, OUTLINE_STROKE_CM / 2.54)
+    if conflicts:
+        label = lambda k: (names[k] if names and k < len(names) else f"Part {k + 1}")
+        i, j, kind = conflicts[0]
+        what = (
+            f"closer than the {spacing:g} in part spacing"
+            if kind == "gap"
+            else "nested inside one another"
+        )
+        more = f" ({len(conflicts) - 1} more pair(s) too)" if len(conflicts) > 1 else ""
+        raise JobValidationError(
+            f"{label(i)} and {label(j)} are {what}{more}. Nest the plate again."
+        )
