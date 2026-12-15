@@ -1,7 +1,7 @@
 import json
 from collections import Counter
 import adsk.core
-from ..commands.AutoArrange import AutoArrange
+from ..commands.AutoArrange import AutoArrange, ApplyLayout
 from ..commands.ScreenshotEnvelope import screenshotEnvelope
 from .safety import job_document, plate_inputs, import_plate
 from .job_status import ensure_completion_response, send_job_error
@@ -14,8 +14,15 @@ def start(data, session):
         rows, current, hashes, labels = plate_inputs(payload, session)
         with job_document():
             occurrences, geometry = import_plate(rows, current, labels)
-            arranged = AutoArrange(current["length"], current["width"])
             part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
+            # A website that nests true shapes sends its layout; older websites
+            # send none and get the bounding-box packer, exactly as before.
+            layout = payload.get("layout")
+            if layout is not None:
+                names = [labels.get(pid, f"Part {pid}") for pid in part_ids]
+                arranged = ApplyLayout(current["length"], current["width"], layout, names)
+            else:
+                arranged = AutoArrange(current["length"], current["width"])
 
             def quantities(indices):
                 return [
@@ -54,6 +61,12 @@ def start(data, session):
                     "geometry": geometry,
                     "spacing": 0.26,
                 }
+                if layout is not None:
+                    arrangement.update(
+                        spacing=arranged.spacing,
+                        frame=arranged.frame,
+                        proposed=arranged.proposed,
+                    )
                 image = screenshotEnvelope(
                     current["length"], current["width"], str(payload["plate_id"])
                 )
