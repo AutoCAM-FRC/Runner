@@ -12,6 +12,7 @@ from ..lib.job_safety import JobValidationError, assignments, part_kind, stock
 from ..commands.MultiImport import importFiles
 from ..commands.DxfImport import import_dxf
 from ..commands.PlateGeometry import orient, validate
+from ..commands.SaveToDrop import DROP_FOLDER, export_failed_archive, save_failed
 
 
 def get_json(session, endpoint):
@@ -49,8 +50,37 @@ def download(url, path, *, step=False, kinds=False):
     return (digest, path) if kinds else digest
 
 
+def _has_geometry(doc):
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    root = design.rootComponent
+    return root.allOccurrences.count > 0 or root.bRepBodies.count > 0
+
+
+def preserve_failed_document(app, doc, name, error):
+    """Keep the partial design and annotate the job error with its location."""
+    try:
+        if not name or not _has_geometry(doc):
+            return
+        saved = save_failed(app, doc, name, pump=adsk.doEvents)
+        if saved:
+            error.saved_to = f'"{saved}" in the {DROP_FOLDER} folder'
+            return
+        archive = export_failed_archive(app, doc, name)
+        if archive:
+            error.saved_to = f'"{archive}" on the Runner'
+    except Exception:
+        # Preserve the original job error even when Fusion cannot save.
+        pass
+
+
 @contextlib.contextmanager
-def job_document():
+def job_document(name=None):
+    """A new, disposable Fusion document for one job.
+
+    If the job fails after putting something in it, the document is first saved
+    to the drop folder (as "<name> FAILED") so it can be opened to see what went
+    wrong, and the error says where it is.
+    """
     app = adsk.core.Application.get()
     original = app.activeDocument
     app.userInterface.workspaces.itemById("FusionSolidEnvironment").activate()
@@ -65,6 +95,10 @@ def job_document():
         )
         design.designType = adsk.fusion.DesignTypes.DirectDesignType
         yield doc
+    except Exception as error:
+        if not getattr(error, "saved_to", None):
+            preserve_failed_document(app, doc, name, error)
+        raise
     finally:
         # Only documents created by this job are disposable.
         doc.close(False)
