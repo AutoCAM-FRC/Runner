@@ -128,5 +128,37 @@ class DropFolderTests(unittest.TestCase):
         self.assertIn("No Fusion project", logs[-1])
 
 
+class SaveFailedTests(unittest.TestCase):
+    def test_saves_failed_document_with_suffix(self):
+        folder = Folder(drop.DROP_FOLDER)
+        app, _ = app_with(project(folder))
+        doc = Doc()
+        self.assertEqual(drop.save_failed(app, doc, "Plate5Job9"), "Plate5Job9 FAILED")
+        self.assertEqual(doc.saved, ("Plate5Job9 FAILED", folder))
+
+    def test_document_the_job_already_saved_keeps_its_name(self):
+        app, _ = app_with(project(Folder(drop.DROP_FOLDER)))
+        doc = Doc()
+        doc.dataFile = types.SimpleNamespace(name="Plate5Job9")
+        self.assertEqual(drop.save_failed(app, doc, "Plate5Job9"), "Plate5Job9")
+        self.assertIsNone(doc.saved)
+
+    def test_failed_save_returns_none_without_raising(self):
+        app, logs = app_with(project(Folder(drop.DROP_FOLDER)))
+        self.assertIsNone(drop.save_failed(app, Doc(accepts=False), "Plate5Job9"))
+        self.assertIn("refused", logs[-1])
+
+    def test_unexpected_error_is_logged_not_raised(self):
+        app, logs = app_with(project(Folder(drop.DROP_FOLDER)))
+
+        class Broken:
+            @property
+            def dataFile(self):
+                raise RuntimeError("document is gone")
+
+        self.assertIsNone(drop.save_failed(app, Broken(), "Plate5Job9"))
+        self.assertIn("document is gone", logs[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

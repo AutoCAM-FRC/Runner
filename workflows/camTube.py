@@ -25,7 +25,7 @@ def start(data, session):
             raise JobValidationError("Choose a tube material before CAM.")
         path = os.path.join(INITIAL_PATH, f"tube_{int(payload['box_tube_id'])}.step")
         download(tube["file"], path, step=True)
-        with job_document():
+        with job_document(f"Tube{int(payload['box_tube_id'])}Job{int(data['id'])}"):
             importFiles([path], [1])
             occurrences = list(
                 adsk.core.Application.get().activeProduct.rootComponent.allOccurrences
@@ -96,4 +96,4 @@ def start(data, session):
             os.remove(bundle)
     except Exception as error:
         adsk.core.Application.get().log(str(error))
-        send_job_error(session, str(error))
+        send_job_error(session, error)

@@ -4,6 +4,8 @@ Students open the saved design from the Fusion data panel to review or tweak
 toolpaths. A failed save never fails the job: the G-code is the product, so
 the error is logged and the job still completes.
 """
+from datetime import datetime
+from pathlib import Path
 import time
 import traceback
 
@@ -60,6 +62,46 @@ def save_document(app, doc, name, *, pump=lambda: None, clock=time.monotonic, sl
     except Exception:
         app.log(f"Could not save '{name}' to the {DROP_FOLDER} folder:\n{traceback.format_exc()}")
         return False
+
+
+def save_failed(app, doc, name, *, pump=lambda: None, clock=time.monotonic, sleep=time.sleep):
+    """Keep a failed job's document so someone can open it and see what went wrong.
+
+    Returns the name it is saved under in the drop folder, or None. A document
+    the job already saved keeps its name; otherwise it is saved as
+    "<name> FAILED". Never raises: the job's own error is what matters.
+    """
+    try:
+        saved = getattr(doc, "dataFile", None)
+        if saved is not None:
+            return getattr(saved, "name", None) or name
+        failed = f"{name} FAILED"
+        if save_document(app, doc, failed, pump=pump, clock=clock, sleep=sleep):
+            return failed
+    except Exception:
+        app.log(f"Could not keep the failed job's document:\n{traceback.format_exc()}")
+    return None
+
+
+def export_failed_archive(app, doc, name):
+    """Keep a local F3D recovery file when Fusion cloud saving fails."""
+    try:
+        from adsk.fusion import Design
+
+        design = Design.cast(doc.products.itemByProductType("DesignProductType"))
+        folder = Path.home() / "Documents" / "AutoCAM Failed Jobs"
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        archive = folder / f"{name} FAILED {stamp}.f3d"
+        manager = design.exportManager
+        options = manager.createFusionArchiveExportOptions(str(archive))
+        if not manager.execute(options) or not archive.is_file():
+            raise RuntimeError("Fusion refused the recovery archive.")
+        app.log(f"Saved a local Fusion recovery archive to {archive}.")
+        return archive
+    except Exception:
+        app.log(f"Could not export the failed job's document:\n{traceback.format_exc()}")
+        return None
 
 
 def save_to_drop(name):

@@ -38,7 +38,7 @@ def start(data, session):
             raise JobValidationError(
                 "The approved arrangement is missing or its inputs changed. Arrange this plate again."
             )
-        with job_document():
+        with job_document(f"Plate{int(payload['plate_id'])}Job{int(data['id'])}"):
             timer = PhaseTimer(f"plate {int(payload['plate_id'])} job {int(data['id'])}")
             occurrences, geometry = import_plate(rows, current, labels)
             timer.mark("import parts")
@@ -161,4 +161,4 @@ def start(data, session):
             os.remove(bundle)
     except Exception as error:
         adsk.core.Application.get().log(str(error))
-        send_job_error(session, str(error))
+        send_job_error(session, error)

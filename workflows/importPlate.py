@@ -3,8 +3,8 @@ from collections import Counter
 import adsk.core
 from ..commands.AutoArrange import AutoArrange
 from ..commands.ScreenshotEnvelope import screenshotEnvelope
-from .safety import job_document, plate_inputs, import_plate
-from .job_status import ensure_completion_response, send_job_error
+from .safety import job_document, plate_inputs, import_plate, preserve_failed_document
+from .job_status import ensure_completion_response, failure_message, send_job_error
 from ..lib.job_safety import fingerprint
 
 
@@ -12,7 +12,8 @@ def start(data, session):
     try:
         payload = data["payload"]
         rows, current, hashes, labels = plate_inputs(payload, session)
-        with job_document():
+        name = f"Plate{int(payload['plate_id'])}ArrangeJob{int(data['id'])}"
+        with job_document(name) as doc:
             occurrences, geometry = import_plate(rows, current, labels)
             arranged = AutoArrange(current["length"], current["width"])
             part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
@@ -26,6 +27,8 @@ def start(data, session):
                 ]
 
             if arranged.excess or arranged.oversized:
+                error = RuntimeError("Parts do not fit within one plate and its edge/cutter margins.")
+                preserve_failed_document(adsk.core.Application.get(), doc, name, error)
                 response = session.post(
                     session.base_url + "/api/jobs/complete",
                     files={
@@ -33,7 +36,7 @@ def start(data, session):
                             None,
                             json.dumps(
                                 {
-                                    "error": "Parts do not fit within one plate and its edge/cutter margins.",
+                                    "error": failure_message(error),
                                     "excess_parts": quantities(arranged.excess),
                                     "oversized_parts": quantities(arranged.oversized),
                                 }
@@ -73,4 +76,4 @@ def start(data, session):
             ensure_completion_response(session, response, "Arrange completion")
     except Exception as error:
         adsk.core.Application.get().log(str(error))
-        send_job_error(session, str(error))
+        send_job_error(session, error)
