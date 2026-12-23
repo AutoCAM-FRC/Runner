@@ -255,10 +255,11 @@ def apply_machining(occurrence, plan, label="Part"):
     """Change this copy of a part as its machining choices say, before CAM:
     a hole drilled with another drill is remade at that drill's size, so the
     drill takes it; a skipped hole is filled (drilled by hand later); a dogbone
-    or relief hole is cut through each chosen corner. Returns whether it
-    changed anything."""
+    or relief hole is cut through each chosen corner. Returns the relief
+    holes cut, [{centre (x, y) cm, radius cm, drill in}], or None if it
+    changed nothing."""
     if not plan["holes"] and not plan["corners"]:
-        return False
+        return None
     proxy = body_for(occurrence)
     native = proxy.nativeObject or proxy
     sites, base = opening_sites(occurrence)
@@ -296,6 +297,7 @@ def apply_machining(occurrence, plan, label="Part"):
                     cylinder(hole["centre"], drill * 2.54 / 2, hole["bottom"] - (over if through else 0), hole["top"] + over),
                     cut,
                 )
+    reliefs = []
     for where, size, action, radius in plan["corners"]:
         found = [c for c in sites["corners"] if c["where"] == where and plan_matches(size, c["r"]) and c["toward"]]
         if not found:
@@ -304,12 +306,14 @@ def apply_machining(occurrence, plan, label="Part"):
             centre, r = notch_circle(corner, radius)
             through = corner["bottom"] <= base + 1e-4
             combine(cylinder(centre, r, corner["bottom"] - (over if through else 0), corner["top"] + over), cut)
+            if action == "relief":
+                reliefs.append({"centre": centre, "radius": r, "drill": radius * 2})
     component = occurrence.component
     name = native.name
     added = component.bRepBodies.add(body)
     native.deleteMe()
     added.name = name
-    return True
+    return reliefs
 
 
 def validate(occurrence, nominal, actual):

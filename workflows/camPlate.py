@@ -8,6 +8,7 @@ from ..config import FINAL_PATH, TOOLS_PATH
 from ..commands.SetupGenerator import SetupGenerator
 from ..commands.DeleteToolpaths import DeleteToolpaths
 from ..commands.PocketPlan import choose_pocket_plan
+from ..commands.ReliefDrills import add_relief_drills
 from ..lib.phase_timer import PhaseTimer
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
@@ -41,10 +42,11 @@ from .job_status import ensure_completion_response, send_job_error
 def apply_choices(payload, rows, occurrences, geometry, libraries, guids, current, labels):
     """The website's answers for holes and corners the tools can't cut as
     drawn (payload.machining, by part id), applied to each copy of the part
-    before CAM. Without any, nothing changes."""
+    before CAM. Without any, nothing changes. Returns the relief holes cut,
+    for drilling once the setup exists, or None if nothing changed."""
     choices = payload.get("machining") or {}
     if not choices:
-        return False
+        return None
     if not isinstance(choices, dict):
         raise JobValidationError("Machining choices are malformed. Queue this sheet again.")
     drills = {}
@@ -56,14 +58,15 @@ def apply_choices(payload, rows, occurrences, geometry, libraries, guids, curren
     def drill_size(tool):
         return drills.get(tool.get("tool_guid")) if isinstance(tool, dict) else None
     part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
-    changed = False
+    reliefs = None
     for index, part_id in enumerate(part_ids):
         plan = machining_plan(choices.get(str(part_id)), drill_size)
         label = labels.get(part_id, f"Part {part_id}")
-        if apply_machining(occurrences[index], plan, label):
+        cut = apply_machining(occurrences[index], plan, label)
+        if cut is not None:
             geometry[index] = validate(occurrences[index], current["thickness"], current["true_depth"])
-            changed = True
-    return changed
+            reliefs = (reliefs or []) + [dict(r, occurrence=occurrences[index], label=label) for r in cut]
+    return reliefs
 
 
 def start(data, session):
@@ -112,7 +115,8 @@ def start(data, session):
                     occurrences, current["length"], current["width"], layout["spacing"]
                 )
             machine, libraries, guids = tooling(payload, session, current["material"])
-            if apply_choices(payload, rows, occurrences, geometry, libraries, guids, current, labels):
+            reliefs = apply_choices(payload, rows, occurrences, geometry, libraries, guids, current, labels)
+            if reliefs is not None:
                 timer.mark("apply machining choices")
             template = os.path.join(
                 os.path.dirname(__file__), "../templates/Plates.f3dhsm-template"
@@ -165,6 +169,9 @@ def start(data, session):
             )
             plan, plan_seconds = choose_pocket_plan(cam)
             timer.mark("generate and choose pocket plan")
+            if reliefs:
+                add_relief_drills(cam, reliefs)
+                timer.mark("relief drilling")
             # With every hole drilled, an empty rest-machining pocket is complete.
             DeleteToolpaths(
                 has_pockets=any(
