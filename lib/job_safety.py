@@ -244,3 +244,208 @@ def needs_pocket(features, drill_diameters):
         not any(abs(hole - drill) <= DRILL_MATCH_IN + 1e-6 for drill in drill_diameters)
         for hole in features.get("holes", ())
     )
+
+
+# True-shape layouts. The website nests the parts' real outlines and sends
+# where each part goes; the runner places them and checks the real outlines
+# before anything is cut. Without a layout the bounding-box packer above runs.
+
+TRUE_SHAPE_MODE = "true-shape"
+MAX_LAYOUT_SPACING_IN = 2.0
+
+
+def _finite(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise JobValidationError(f"{label} must be a number.")
+    number = float(value)
+    if not math.isfinite(number):
+        raise JobValidationError(f"{label} must be a finite number.")
+    return number
+
+
+def layout_request(layout, count, length, width):
+    """Check a layout the website proposed for `count` part instances.
+
+    The layout is {"frame", "spacing", "placements": [{"index", "x", "y",
+    "angle"}]} in inches and degrees. Instance `index` follows the job's
+    assignments sorted by part ID, each repeated by its quantity: the order
+    the parts are imported in. A placement takes the part as imported, with
+    its lower-left bounding corner moved to the origin, turns it
+    counter-clockwise by `angle` about the origin, then moves it by (x, y)
+    from the sheet's lower-left corner. So (x, y) is where that corner (the
+    pivot) ends up; after a turn it is no longer the lower-left corner.
+    """
+    if not isinstance(layout, dict):
+        raise JobValidationError("The proposed layout is not readable. Nest the plate again.")
+    spacing = positive(layout.get("spacing"), "Part spacing")
+    frame = positive(layout.get("frame"), "Edge distance")
+    if spacing > MAX_LAYOUT_SPACING_IN:
+        raise JobValidationError(f"Part spacing must be at most {MAX_LAYOUT_SPACING_IN:g} in.")
+    if length <= 2 * frame or width <= 2 * frame:
+        raise JobValidationError("Plate dimensions must exceed the two edge margins.")
+    rows = layout.get("placements")
+    if not isinstance(rows, list) or len(rows) != count:
+        raise JobValidationError(
+            "The proposed layout does not place every part exactly once. Nest the plate again."
+        )
+    seen, placements = set(), []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise JobValidationError("The proposed layout is not readable. Nest the plate again.")
+        index = row.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count or index in seen:
+            raise JobValidationError(
+                "The proposed layout does not place every part exactly once. Nest the plate again."
+            )
+        seen.add(index)
+        placements.append(
+            {
+                "index": index,
+                "x": _finite(row.get("x"), "Placement x"),
+                "y": _finite(row.get("y"), "Placement y"),
+                "angle": _finite(row.get("angle", 0), "Placement angle") % 360.0,
+            }
+        )
+    return {
+        "frame": frame,
+        "spacing": spacing,
+        "placements": sorted(placements, key=lambda p: p["index"]),
+    }
+
+
+def placement_affine(angle_degrees, x, y, low_x, low_y):
+    """The 2D map of one placement: (c, s, tx, ty) with
+    p' = (c*px - s*py + tx, s*px + c*py + ty). It moves the part's lower-left
+    bounding corner `low` to the origin, turns it by `angle_degrees` about the
+    origin, then moves it by (x, y)."""
+    a = math.radians(angle_degrees)
+    c, s = math.cos(a), math.sin(a)
+    tx = x - (c * low_x - s * low_y)
+    ty = y - (s * low_x + c * low_y)
+    return c, s, tx, ty
+
+
+def apply_affine(affine, points):
+    c, s, tx, ty = affine
+    return [(c * px - s * py + tx, s * px + c * py + ty) for px, py in points]
+
+
+def _ring_bounds(ring):
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _segments(ring):
+    return [(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+
+
+def _orient(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _on_segment(a, b, p):
+    return min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+
+
+def _segments_cross(p, q, a, b):
+    d1, d2 = _orient(a, b, p), _orient(a, b, q)
+    d3, d4 = _orient(p, q, a), _orient(p, q, b)
+    if ((d1 > 0) != (d2 > 0)) and d1 != 0 and d2 != 0 and ((d3 > 0) != (d4 > 0)) and d3 != 0 and d4 != 0:
+        return True
+    return (
+        (d1 == 0 and _on_segment(a, b, p))
+        or (d2 == 0 and _on_segment(a, b, q))
+        or (d3 == 0 and _on_segment(p, q, a))
+        or (d4 == 0 and _on_segment(p, q, b))
+    )
+
+
+def _point_segment_d2(p, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2))
+    ex, ey = a[0] + t * dx - p[0], a[1] + t * dy - p[1]
+    return ex * ex + ey * ey
+
+
+def segment_distance(p, q, a, b):
+    """Shortest distance between segments pq and ab."""
+    if _segments_cross(p, q, a, b):
+        return 0.0
+    return math.sqrt(min(
+        _point_segment_d2(p, a, b), _point_segment_d2(q, a, b),
+        _point_segment_d2(a, p, q), _point_segment_d2(b, p, q),
+    ))
+
+
+def point_in_ring(point, ring):
+    x, y = point
+    inside = False
+    for (x1, y1), (x2, y2) in _segments(ring):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def _near(segments, box, reach):
+    x0, y0, x1, y1 = box
+    return [
+        (p, q) for p, q in segments
+        if max(p[0], q[0]) >= x0 - reach and min(p[0], q[0]) <= x1 + reach
+        and max(p[1], q[1]) >= y0 - reach and min(p[1], q[1]) <= y1 + reach
+    ]
+
+
+def ring_deviation(points, ring):
+    """How far the farthest of `points` is from the closed outline `ring`."""
+    segments = _segments(ring)
+    return max(
+        math.sqrt(min(_point_segment_d2(p, a, b) for a, b in segments)) for p in points
+    )
+
+
+def _sample(points, count):
+    if len(points) <= count:
+        return list(points)
+    return [points[round(k * (len(points) - 1) / (count - 1))] for k in range(count)]
+
+
+def same_outline(a, b, tolerance, samples=64):
+    """Whether two traced outlines of one edge match within tolerance, checked
+    on up to `samples` points of each (a misplaced part is off by far more)."""
+    return (
+        ring_deviation(_sample(a, samples), b) <= tolerance
+        and ring_deviation(_sample(b, samples), a) <= tolerance
+    )
+
+
+def true_shape_conflicts(rings, spacing, tolerance=0.0):
+    """Pairs of parts that are too close or nested, from their outer outlines.
+
+    rings: one closed outline per part, in sheet inches, traced with chords
+    that stay within `tolerance` of the true edge. A curve can bulge up to
+    `tolerance` past its chords, so each pair needs a traced gap of at least
+    spacing + 2 * tolerance. A part inside another part's outline (in one of
+    its holes) is refused too: that hole is cleared by a pocket bounded by the
+    outer outline, which would cut the nested part.
+
+    Returns [(i, j, "gap" | "inside")] with i < j.
+    """
+    need = spacing + 2 * tolerance - 1e-9
+    boxes = [_ring_bounds(r) for r in rings]
+    segments = [_segments(r) for r in rings]
+    conflicts = []
+    for i in range(len(rings)):
+        ax0, ay0, ax1, ay1 = boxes[i]
+        for j in range(i + 1, len(rings)):
+            bx0, by0, bx1, by1 = boxes[j]
+            if bx0 > ax1 + need or ax0 > bx1 + need or by0 > ay1 + need or ay0 > by1 + need:
+                continue
+            near_a = _near(segments[i], boxes[j], need)
+            near_b = _near(segments[j], boxes[i], need)
+            if any(segment_distance(p, q, a, b) < need for p, q in near_a for a, b in near_b):
+                conflicts.append((i, j, "gap"))
+            elif point_in_ring(rings[i][0], rings[j]) or point_in_ring(rings[j][0], rings[i]):
+                conflicts.append((i, j, "inside"))
+    return conflicts

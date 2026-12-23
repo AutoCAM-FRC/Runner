@@ -153,9 +153,9 @@ class SafetyTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             tools._choose_preset(tool, "Polycarbonate")
+        # A tool whose name says no material is trusted to the library it's in.
         tool["description"] = "NotCorrect!"
-        with self.assertRaises(ValueError):
-            tools._choose_preset(tool, "Aluminum")
+        self.assertEqual(tools._choose_preset(tool, "Aluminum")["name"], "Default preset")
 
     def test_no_wrong_material_fallback(self):
         tool = {"start-values": {"presets": [{"name": "Aluminum 6061"}]}}
@@ -169,17 +169,31 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(tools._choose_preset(drill, "Polycarb")["n"], 8000)
         self.assertEqual(tools._choose_preset(drill, "AL 7075")["n"], 8000)
 
-    def test_end_mill_default_preset_still_needs_the_material(self):
+    def test_end_mill_default_preset_is_trusted_to_its_library(self):
+        # The team's PolycarbSwift library: a generic plastics bit with Fusion's default preset.
         mill = {"description": "Plastic 4mm End Mill", "type": "flat end mill",
                 "start-values": {"presets": [{"name": "Default preset"}]}}
+        self.assertEqual(tools._choose_preset(mill, "Polycarb")["name"], "Default preset")
+
+    def test_end_mill_named_for_another_material_is_refused(self):
+        for description, material in (("6061 Aluminum End Mill", "Polycarb"), ("Polycarb O-flute", "AL 6061"),
+                                      ("MDF Compression Bit", "Polycarb"), ("Acrylic O-flute", "AL 7075")):
+            mill = {"description": description, "type": "flat end mill",
+                    "start-values": {"presets": [{"name": "Default preset"}]}}
+            with self.subTest(description=description, material=material), self.assertRaises(ValueError):
+                tools._choose_preset(mill, material)
+
+    def test_default_preset_is_used_when_no_preset_names_the_material(self):
+        drill = {"description": "Drill #7", "type": "drill",
+                 "start-values": {"presets": [{"name": "Aluminum - Drilling"}, {"name": "Default preset", "n": 9000}]}}
+        self.assertEqual(tools._choose_preset(drill, "Polycarb")["n"], 9000)
+        self.assertEqual(tools._choose_preset(drill, "AL 6061")["name"], "Aluminum - Drilling")
+
+    def test_only_other_materials_presets_is_still_refused(self):
+        mill = {"description": "End Mill (0.125\")", "type": "flat end mill",
+                "start-values": {"presets": [{"name": "Aluminum"}, {"name": "MDF"}]}}
         with self.assertRaises(ValueError):
             tools._choose_preset(mill, "Polycarb")
-
-    def test_drill_with_other_named_presets_is_not_a_free_pass(self):
-        drill = {"description": "Drill #7", "type": "drill",
-                 "start-values": {"presets": [{"name": "Default preset"}, {"name": "Aluminum - Drilling"}]}}
-        with self.assertRaises(ValueError):
-            tools._choose_preset(drill, "Polycarb")
 
     def test_aluminum_grades_do_not_share_presets(self):
         def mill(preset, description="End Mill (0.125\")"):
