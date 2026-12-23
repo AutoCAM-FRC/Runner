@@ -6,7 +6,10 @@ import adsk.fusion
 from ..lib.job_safety import (
     JobValidationError,
     check_thickness,
+    inside_corner_points,
     inside_corners,
+    notch_circle,
+    plan_matches,
     round_hole_diameter,
     true_shape_conflicts,
 )
@@ -195,6 +198,122 @@ def _top_face_openings(face, features, top):
                 _loop_corners(loop, False, "inside", features)
         else:
             features["holes"].append(diameter)
+
+
+def _wall_bottom(loop, face):
+    """How deep an opening goes: the lowest point of the walls around a loop."""
+    low = None
+    for edge in loop.edges:
+        for wall in edge.faces:
+            if wall != face:
+                z = wall.boundingBox.minPoint.z
+                low = z if low is None else min(low, z)
+    return low
+
+
+def opening_sites(occurrence):
+    """Where the part's round holes and inside corners are, read as validate
+    reads them for the website: {"holes": [{d (in), centre (x, y), top, bottom}],
+    "corners": [{r (in), where, at, toward, top, bottom}]}, in cm, assembly space."""
+    body = body_for(occurrence)
+    low, high = bounds(body)
+    tol = 0.0005 * 2.54
+    sites = {"holes": [], "corners": []}
+
+    def corners(loop, material_inside, where, top, bottom):
+        edges = [_coedge_shape(loop.coEdges.item(i)) for i in range(loop.coEdges.count)]
+        for corner in inside_corner_points(edges, material_inside):
+            sites["corners"].append(dict(corner, where=where, top=top, bottom=bottom))
+
+    for face in body.faces:
+        if face.geometry is None or face.geometry.objectType != adsk.core.Plane.classType():
+            continue
+        n = face_normal(face)
+        if n.z < 0.99999:
+            continue
+        z = face.pointOnFace.z
+        top = z >= high.z - tol
+        for loop in face.loops:
+            if loop.isOuter:
+                if top:
+                    corners(loop, True, "outline", z, low.z)
+                continue
+            shapes = [_edge_shape(e) for e in loop.edges]
+            diameter = round_hole_diameter(shapes)
+            bottom = _wall_bottom(loop, face)
+            if bottom is None:
+                continue
+            if diameter is None:
+                if top:
+                    corners(loop, False, "inside", z, bottom)
+            else:
+                sites["holes"].append({"d": diameter, "centre": shapes[0][1], "top": z, "bottom": bottom})
+    return sites, low.z
+
+
+def apply_machining(occurrence, plan, label="Part"):
+    """Change this copy of a part as its machining choices say, before CAM:
+    a hole drilled with another drill is remade at that drill's size, so the
+    drill takes it; a skipped hole is filled (drilled by hand later); a dogbone
+    or relief hole is cut through each chosen corner. Returns the relief
+    holes cut, [{centre (x, y) cm, radius cm, drill in}], or None if it
+    changed nothing."""
+    if not plan["holes"] and not plan["corners"]:
+        return None
+    proxy = body_for(occurrence)
+    native = proxy.nativeObject or proxy
+    sites, base = opening_sites(occurrence)
+    to_part = occurrence.transform2.copy()
+    to_part.invert()
+    manager = adsk.fusion.TemporaryBRepManager.get()
+    body = manager.copy(native)
+    over = 0.001 * 2.54  # past a face that opens to air, so nothing is left there
+
+    def cylinder(centre, radius, bottom, top):
+        a = adsk.core.Point3D.create(centre[0], centre[1], bottom)
+        b = adsk.core.Point3D.create(centre[0], centre[1], top)
+        a.transformBy(to_part)
+        b.transformBy(to_part)
+        return manager.createCylinderOrCone(a, radius, b, radius)
+
+    def combine(tool, kind):
+        if not manager.booleanOperation(body, tool, kind):
+            raise JobValidationError(f"{label}: couldn't apply a machining choice to the model.")
+
+    union = adsk.fusion.BooleanTypes.UnionBooleanType
+    cut = adsk.fusion.BooleanTypes.DifferenceBooleanType
+    for size, action, drill in plan["holes"]:
+        holes = [h for h in sites["holes"] if plan_matches(size, h["d"])]
+        if not holes:
+            raise JobValidationError(
+                f"{label}: no {size:.3f} in hole was found to apply its choice to. Send the sheet again."
+            )
+        for hole in holes:
+            through = hole["bottom"] <= base + 1e-4
+            # Fill the hole a hair wider than it was, then drill it again.
+            combine(cylinder(hole["centre"], hole["d"] * 2.54 / 2 + over / 4, hole["bottom"], hole["top"]), union)
+            if action == "drill":
+                combine(
+                    cylinder(hole["centre"], drill * 2.54 / 2, hole["bottom"] - (over if through else 0), hole["top"] + over),
+                    cut,
+                )
+    reliefs = []
+    for where, size, action, radius in plan["corners"]:
+        found = [c for c in sites["corners"] if c["where"] == where and plan_matches(size, c["r"]) and c["toward"]]
+        if not found:
+            adsk.core.Application.get().log(f"{label}: no {where} corner of {size} in found for its {action}.")
+        for corner in found:
+            centre, r = notch_circle(corner, radius)
+            through = corner["bottom"] <= base + 1e-4
+            combine(cylinder(centre, r, corner["bottom"] - (over if through else 0), corner["top"] + over), cut)
+            if action == "relief":
+                reliefs.append({"centre": centre, "radius": r, "drill": radius * 2})
+    component = occurrence.component
+    name = native.name
+    added = component.bRepBodies.add(body)
+    native.deleteMe()
+    added.name = name
+    return reliefs
 
 
 def validate(occurrence, nominal, actual):

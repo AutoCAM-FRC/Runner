@@ -281,12 +281,11 @@ def _signed_area(edges):
     return 0.5 * sum(_cross(points[i], points[(i + 1) % len(points)]) for i in range(len(points)))
 
 
-def inside_corners(edges, material_inside):
-    """Radii in inches of the corners in one loop that the material wraps
-    around: an arc's radius, or 0 for a sharp corner. `edges` are in loop order,
-    each {kind: line|arc|circle|other, start, end, mid (x, y) cm} and for arcs
-    {center (x, y) cm, radius cm, ccw as walked}. material_inside: True for a
-    part's outline (material within), False for a hole or pocket opening."""
+def inside_corner_points(edges, material_inside):
+    """The corners in one loop that the material wraps around, with where
+    they are: {r: radius in inches (0 for a sharp corner), at: the corner's
+    deepest point into the material (x, y cm), toward: unit vector from there
+    into the open side}. Arguments as for inside_corners."""
     if not edges:
         return []
     # Walk with the material on the left whichever way the loop was given.
@@ -295,15 +294,94 @@ def inside_corners(edges, material_inside):
     corners = []
     for i, edge in enumerate(edges):
         if edge["kind"] == "arc" and not edge["ccw"]:
-            corners.append(round(edge["radius"] / 2.54, 4))
+            toward = _unit(_sub(edge["center"], edge["mid"]))
+            corners.append({"r": round(edge["radius"] / 2.54, 4), "at": edge["mid"], "toward": toward})
         following = edges[(i + 1) % len(edges)]
         out_dir, in_dir = _tangent(edge, False), _tangent(following, True)
         if out_dir is None or in_dir is None or len(edges) == 1:
             continue
         turn = math.atan2(_cross(out_dir, in_dir), out_dir[0] * in_dir[0] + out_dir[1] * in_dir[1])
         if turn < -SHARP_TURN_RAD:
-            corners.append(0.0)
+            # The open side is on the right of both edges.
+            right = (out_dir[1] + in_dir[1], -out_dir[0] - in_dir[0])
+            corners.append({"r": 0.0, "at": edge["end"], "toward": _unit(right)})
     return corners
+
+
+def inside_corners(edges, material_inside):
+    """Radii in inches of the corners in one loop that the material wraps
+    around: an arc's radius, or 0 for a sharp corner. `edges` are in loop order,
+    each {kind: line|arc|circle|other, start, end, mid (x, y) cm} and for arcs
+    {center (x, y) cm, radius cm, ccw as walked}. material_inside: True for a
+    part's outline (material within), False for a hole or pocket opening."""
+    return [c["r"] for c in inside_corner_points(edges, material_inside)]
+
+
+# Machining choices the website saved for a part (payload.machining), as the
+# CAM job applies them to its own copy of the part before CAM.
+CHOICE_MATCH_IN = 0.0006  # sizes come rounded to 4 places
+NOTCH_SLACK_IN = 0.001  # a dogbone or relief a hair over its cutter, so it is cut clean
+
+
+def notch_circle(corner, radius_in):
+    """The circle to cut at a corner so a cutter of radius_in reaches its
+    deepest point: through that point, centred toward the open side.
+    Returns (centre (x, y) cm, radius cm)."""
+    r = radius_in * 2.54
+    centre = (corner["at"][0] + corner["toward"][0] * r, corner["at"][1] + corner["toward"][1] * r)
+    return centre, r + NOTCH_SLACK_IN * 2.54
+
+
+def machining_plan(entries, drill_size):
+    """What to change on one part, from the website's choices for it:
+    {"holes": [(size in, "drill"|"skip", drill in or None)],
+     "corners": [(where, size in, "keep"|"dogbone"|"relief", cutter radius in)]}.
+    drill_size(tool) gives a chosen drill's diameter in inches from the job's
+    tool libraries (None if it isn't in them). Anything else is refused, so a
+    choice is never quietly dropped."""
+    plan = {"holes": [], "corners": []}
+    if entries is None:
+        return plan
+    if not isinstance(entries, list):
+        raise JobValidationError("Machining choices are malformed. Queue this sheet again.")
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("choice"), dict):
+            raise JobValidationError("Machining choices are malformed. Queue this sheet again.")
+        kind, choice = entry.get("kind"), entry["choice"]
+        action = choice.get("do")
+        size = entry.get("size")
+        if not isinstance(size, (int, float)) or size < 0 or size > 100:
+            raise JobValidationError("A machining choice has no usable size. Queue this sheet again.")
+        diameter = None
+        if action in ("drill", "relief"):
+            diameter = drill_size(choice.get("tool") or {})
+            if not diameter or diameter <= 0:
+                raise JobValidationError(
+                    "A drill chosen for a hole or corner isn't in this sheet's tool libraries. Choose again."
+                )
+        if kind == "hole" and action in ("drill", "skip"):
+            plan["holes"].append((float(size), action, diameter))
+        elif kind == "corner" and action in ("keep", "dogbone", "relief") and entry.get("where") in ("inside", "outline"):
+            if action == "keep":
+                continue
+            if action == "dogbone":
+                cutter = entry.get("cutter")
+                if not isinstance(cutter, (int, float)) or cutter <= 0:
+                    raise JobValidationError("A dogbone choice has no cutter size. Queue this sheet again.")
+                radius = cutter / 2
+            else:
+                radius = diameter / 2
+            plan["corners"].append((entry["where"], float(size), action, radius))
+        else:
+            raise JobValidationError(
+                "This Runner can't apply one of the machining choices. Update the Runner."
+            )
+    return plan
+
+
+def plan_matches(planned, measured):
+    """Whether a planned size refers to a measured one (inches)."""
+    return abs(planned - measured) <= CHOICE_MATCH_IN
 
 
 def part_features(part_ids, geometry):
