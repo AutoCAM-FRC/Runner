@@ -13,6 +13,7 @@ from .workflows import setupTemp as setupTemp
 from .config import *
 from .servers import Server, parse_servers
 import requests
+from .lib.http_retry import new_session
 
 _ADDIN_DIR = os.path.dirname(os.path.realpath(__file__))
 _ENV_PATH = os.path.join(_ADDIN_DIR, ".env")
@@ -62,7 +63,7 @@ def _fire_job_queue_event() -> None:
 
 
 def _make_session(server: Server) -> requests.Session:
-    session = requests.Session()
+    session = new_session()
     session.headers.update({"Authorization": f"Bearer {server.api_key}"})
     # Workflows build every URL from session.base_url, so a job always talks to the
     # server it came from.
@@ -79,7 +80,8 @@ def _process_job(job: dict, session: requests.Session) -> None:
             "Server does not support job claim tokens. Update WebUI and runner together."
         )
     _queue_log(f"[{session.server_name}] Starting {job.get('kind')} job {job.get('id')}")
-    scoped = requests.Session()
+    # Retries ride out an AutoCAM restart mid-job instead of failing the job.
+    scoped = new_session()
     scoped.headers.update(session.headers)
     scoped.base_url = session.base_url
     scoped.server_name = session.server_name
@@ -93,7 +95,7 @@ def _process_job(job: dict, session: requests.Session) -> None:
     lost = threading.Event()
 
     def heartbeat():
-        heartbeat_session = requests.Session()
+        heartbeat_session = new_session()
         heartbeat_session.headers.update(scoped.headers)
         while not stop.wait(20):
             try:

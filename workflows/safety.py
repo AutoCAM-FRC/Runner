@@ -7,7 +7,10 @@ import tempfile
 import adsk.core
 import adsk.fusion
 from ..config import INITIAL_PATH, TOOLS_PATH
-import requests
+from ..lib.http_retry import new_session
+
+# Asset downloads from object storage: no API token, but the same retries.
+_downloads = new_session()
 from ..lib.job_safety import JobValidationError, assignments, part_kind, stock
 from ..commands.MultiImport import importFiles
 from ..commands.DxfImport import import_dxf
@@ -26,7 +29,7 @@ def get_json(session, endpoint):
 
 def download(url, path, *, step=False, kinds=False):
     # Never send the API bearer token to object storage, and never reuse cached bytes.
-    response = requests.get(url, timeout=(10, 60))
+    response = _downloads.get(url, timeout=(10, 60))
     response.raise_for_status()
     content = response.content
     if not content or len(content) > 100 * 1024 * 1024:

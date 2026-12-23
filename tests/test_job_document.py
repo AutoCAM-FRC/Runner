@@ -67,6 +67,7 @@ def load_safety(doc, saves):
         "rr": package,
         "rr.config": stub("rr.config", INITIAL_PATH="", TOOLS_PATH=""),
         "rr.lib": stub("rr.lib", __path__=[]),
+        "rr.lib.http_retry": stub("rr.lib.http_retry", new_session=lambda: None),
         "rr.lib.job_safety": stub(
             "rr.lib.job_safety", JobValidationError=ValueError, assignments=None, part_kind=None, stock=None
         ),
