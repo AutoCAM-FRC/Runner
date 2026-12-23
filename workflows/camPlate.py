@@ -12,6 +12,7 @@ from ..lib.phase_timer import PhaseTimer
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
 from ..commands.PlateGeometry import (
+    apply_machining,
     validate,
     body_for,
     bounds,
@@ -19,6 +20,7 @@ from ..commands.PlateGeometry import (
     validate_true_shape_layout,
 )
 from ..lib.job_safety import (
+    machining_plan,
     JobValidationError,
     TRUE_SHAPE_MODE,
     fingerprint,
@@ -34,6 +36,34 @@ from .templateTools import (
     validate_template_tool_reach,
 )
 from .job_status import ensure_completion_response, send_job_error
+
+
+def apply_choices(payload, rows, occurrences, geometry, libraries, guids, current, labels):
+    """The website's answers for holes and corners the tools can't cut as
+    drawn (payload.machining, by part id), applied to each copy of the part
+    before CAM. Without any, nothing changes."""
+    choices = payload.get("machining") or {}
+    if not choices:
+        return False
+    if not isinstance(choices, dict):
+        raise JobValidationError("Machining choices are malformed. Queue this sheet again.")
+    drills = {}
+    for path in libraries:
+        with open(path, encoding="utf8") as stream:
+            for tool in json.load(stream).get("data", []):
+                if tool.get("guid") in guids and _is_drill_tool(tool):
+                    drills[tool["guid"]] = _tool_diameter(tool)
+    def drill_size(tool):
+        return drills.get(tool.get("tool_guid")) if isinstance(tool, dict) else None
+    part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
+    changed = False
+    for index, part_id in enumerate(part_ids):
+        plan = machining_plan(choices.get(str(part_id)), drill_size)
+        label = labels.get(part_id, f"Part {part_id}")
+        if apply_machining(occurrences[index], plan, label):
+            geometry[index] = validate(occurrences[index], current["thickness"], current["true_depth"])
+            changed = True
+    return changed
 
 
 def start(data, session):
@@ -82,6 +112,8 @@ def start(data, session):
                     occurrences, current["length"], current["width"], layout["spacing"]
                 )
             machine, libraries, guids = tooling(payload, session, current["material"])
+            if apply_choices(payload, rows, occurrences, geometry, libraries, guids, current, labels):
+                timer.mark("apply machining choices")
             template = os.path.join(
                 os.path.dirname(__file__), "../templates/Plates.f3dhsm-template"
             )
