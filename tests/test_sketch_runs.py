@@ -38,10 +38,33 @@ class RunsTests(unittest.TestCase):
         drawn = {p for _, ps in pieces for p in ps}
         self.assertTrue(set(pts) <= drawn)
 
-    def test_a_smooth_blob_is_one_closed_spline(self):
-        pts = [(math.cos(t) * (2 + 0.3 * math.sin(3 * t)), math.sin(t) * (2 + 0.3 * math.sin(3 * t)))
-               for t in (2 * math.pi * k / 400 for k in range(400))]
+    def test_a_small_smooth_blob_is_one_closed_spline(self):
+        pts = [(math.cos(t) * (0.5 + 0.01 * math.sin(3 * t)), math.sin(t) * (0.5 + 0.01 * math.sin(3 * t)))
+               for t in (2 * math.pi * k / 40 for k in range(40))]
         self.assertEqual(sr.runs(pts), [("closed", pts)])
+
+    def test_a_large_smooth_blob_is_chained_short_splines(self):
+        # HAR-2150's pliers cutout: one 961-point spline locked Fusion up for hours.
+        pts = [(math.cos(t) * (2 + 0.3 * math.sin(3 * t)), math.sin(t) * (2 + 0.3 * math.sin(3 * t)))
+               for t in (2 * math.pi * k / 961 for k in range(961))]
+        pieces = sr.runs(pts)
+        self.assertTrue(all(kind == "spline" for kind, _ in pieces))
+        self.assertTrue(all(sr.MIN_RUN_CHORDS + 1 <= len(p) <= sr.MAX_SPLINE_POINTS for _, p in pieces))
+        self.assertTrue(closes(pieces))
+        self.assertEqual(pieces[0][1][0], pts[0])
+        self.assertEqual([q for _, p in pieces for q in p[:-1]], pts)
+
+    def test_a_long_open_run_splits_into_even_chunks_through_every_point(self):
+        # A long gentle arc between two sharp corners.
+        curve = arc(0, 0, 10, 0, math.pi / 2, 300)
+        pts = curve + [(0, -2), (12, -2)]
+        pieces = sr.runs(pts)
+        splines = [p for kind, p in pieces if kind == "spline"]
+        self.assertGreater(len(splines), 1)
+        self.assertTrue(all(len(p) <= sr.MAX_SPLINE_POINTS for p in splines))
+        self.assertLessEqual(max(map(len, splines)) - min(map(len, splines)), 1)
+        self.assertTrue(closes(pieces))
+        self.assertEqual({q for p in splines for q in p}, set(curve))
 
     def test_a_slot_with_sharp_ends_breaks_at_the_corners(self):
         pts = [(0, 0), (1, 0)] + arc(1, 0.1, 0.1, -math.pi / 2, math.pi / 2, 20)[1:-1] + [(1, 0.2), (0, 0.2)]
@@ -59,7 +82,8 @@ class RunsTests(unittest.TestCase):
     def test_a_teardrop_with_one_corner_keeps_its_whole_outline(self):
         pts = [(0, 3)] + arc(0, 0, 1, math.radians(60), math.radians(480), 90)[1:-1]
         pieces = sr.runs(pts)
-        self.assertEqual(len([k for k, _ in pieces if k == "spline"]), 1)
+        splines = [p for k, p in pieces if k == "spline"]
+        self.assertEqual(len(splines), 2)  # the 90-point arc, split under MAX_SPLINE_POINTS
         self.assertTrue(closes(pieces))
         self.assertTrue(set(pts) <= {p for _, ps in pieces for p in ps})
 

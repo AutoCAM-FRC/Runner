@@ -11,8 +11,20 @@ from ..commands.PocketPlan import choose_pocket_plan
 from ..lib.phase_timer import PhaseTimer
 from ..commands.NewNCProgram import export
 from ..commands.SaveToDrop import save_to_drop
-from ..commands.PlateGeometry import validate, body_for, bounds, validate_layout
-from ..lib.job_safety import JobValidationError, fingerprint, needs_pocket
+from ..commands.PlateGeometry import (
+    validate,
+    body_for,
+    bounds,
+    validate_layout,
+    validate_true_shape_layout,
+)
+from ..lib.job_safety import (
+    JobValidationError,
+    TRUE_SHAPE_MODE,
+    fingerprint,
+    needs_pocket,
+    positive,
+)
 from .safety import job_document, plate_inputs, import_plate, tooling
 from .templateTools import (
     patch_cam_template_with_tool_libraries,
@@ -55,9 +67,20 @@ def start(data, session):
                 validate(
                     occurrences[p["index"]], current["thickness"], current["true_depth"]
                 )
-            validate_layout(
-                occurrences, current["length"], current["width"], layout["spacing"]
-            )
+            if layout.get("mode") == TRUE_SHAPE_MODE:
+                part_ids = [r["part_id"] for r in rows for _ in range(r["quantity"])]
+                validate_true_shape_layout(
+                    occurrences,
+                    current["length"],
+                    current["width"],
+                    positive(layout["spacing"], "Part spacing"),
+                    positive(layout.get("frame"), "Edge distance"),
+                    [labels.get(pid, f"Part {pid}") for pid in part_ids],
+                )
+            else:
+                validate_layout(
+                    occurrences, current["length"], current["width"], layout["spacing"]
+                )
             machine, libraries, guids = tooling(payload, session, current["material"])
             template = os.path.join(
                 os.path.dirname(__file__), "../templates/Plates.f3dhsm-template"

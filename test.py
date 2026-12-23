@@ -85,12 +85,24 @@ def _process_job(job: dict, session: requests.Session) -> None:
     scoped.headers.update(session.headers)
     scoped.base_url = session.base_url
     scoped.server_name = session.server_name
-    scoped.headers.update(
-        {
-            "X-AutoCAM-Job-Id": str(job["id"]),
-            "X-AutoCAM-Claim-Token": job["claim_token"],
-        }
-    )
+    claim = {
+        "X-AutoCAM-Job-Id": str(job["id"]),
+        "X-AutoCAM-Claim-Token": job["claim_token"],
+    }
+    scoped.headers.update(claim)
+    scoped.log = _queue_log
+    # The other servers, holding the same claim: a result the job's own server
+    # can't take yet may still be recorded through one of them.
+    scoped.fallbacks = []
+    for other in sessions:
+        if other.base_url == session.base_url:
+            continue
+        fallback = requests.Session()
+        fallback.headers.update(other.headers)
+        fallback.headers.update(claim)
+        fallback.base_url = other.base_url
+        fallback.server_name = other.server_name
+        scoped.fallbacks.append(fallback)
     stop = threading.Event()
     lost = threading.Event()
 
@@ -124,6 +136,8 @@ def _process_job(job: dict, session: requests.Session) -> None:
     finally:
         stop.set()
         worker.join(timeout=16)
+        for fallback in scoped.fallbacks:
+            fallback.close()
         scoped.close()
 
 
