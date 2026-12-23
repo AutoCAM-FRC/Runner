@@ -233,6 +233,99 @@ def round_hole_diameter(edges):
     return 2 * radius / 2.54
 
 
+# Inside corners: where the material wraps around the cutter, a cutter cuts
+# no tighter than its own radius. Each loop is walked with the material on its
+# left; there an arc that turns right is such a corner (radius = the arc's) and
+# so is a sharp right turn between two edges (radius 0). Arcs turning left and
+# left turns are outside corners any cutter reaches.
+SHARP_TURN_RAD = math.radians(5)
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1])
+
+
+def _cross(a, b):
+    return a[0] * b[1] - a[1] * b[0]
+
+
+def _unit(v):
+    n = math.hypot(v[0], v[1])
+    return (v[0] / n, v[1] / n) if n > 1e-12 else None
+
+
+def _reverse(edge):
+    flipped = dict(edge, start=edge["end"], end=edge["start"], mid=edge.get("mid"))
+    if "ccw" in edge:
+        flipped["ccw"] = not edge["ccw"]
+    return flipped
+
+
+def _tangent(edge, at_start):
+    """Direction of travel at an edge's start or end, or None if unknown."""
+    point = edge["start"] if at_start else edge["end"]
+    if edge["kind"] == "line":
+        return _unit(_sub(edge["end"], edge["start"]))
+    if edge["kind"] in ("arc", "circle"):
+        rx, ry = _sub(point, edge["center"])
+        return _unit((-ry, rx) if edge["ccw"] else (ry, -rx))
+    return None
+
+
+def _signed_area(edges):
+    points = []
+    for edge in edges:
+        points.append(edge["start"])
+        if edge.get("mid") is not None:
+            points.append(edge["mid"])
+    return 0.5 * sum(_cross(points[i], points[(i + 1) % len(points)]) for i in range(len(points)))
+
+
+def inside_corners(edges, material_inside):
+    """Radii in inches of the corners in one loop that the material wraps
+    around: an arc's radius, or 0 for a sharp corner. `edges` are in loop order,
+    each {kind: line|arc|circle|other, start, end, mid (x, y) cm} and for arcs
+    {center (x, y) cm, radius cm, ccw as walked}. material_inside: True for a
+    part's outline (material within), False for a hole or pocket opening."""
+    if not edges:
+        return []
+    # Walk with the material on the left whichever way the loop was given.
+    if (_signed_area(edges) > 0) != material_inside:
+        edges = [_reverse(e) for e in reversed(edges)]
+    corners = []
+    for i, edge in enumerate(edges):
+        if edge["kind"] == "arc" and not edge["ccw"]:
+            corners.append(round(edge["radius"] / 2.54, 4))
+        following = edges[(i + 1) % len(edges)]
+        out_dir, in_dir = _tangent(edge, False), _tangent(following, True)
+        if out_dir is None or in_dir is None or len(edges) == 1:
+            continue
+        turn = math.atan2(_cross(out_dir, in_dir), out_dir[0] * in_dir[0] + out_dir[1] * in_dir[1])
+        if turn < -SHARP_TURN_RAD:
+            corners.append(0.0)
+    return corners
+
+
+def part_features(part_ids, geometry):
+    """What each part has that a tool must fit, for the website to check
+    against the sheet's tools: round hole diameters and inside corner radii
+    (inches), keyed by part id. Copies of a part are alike; the first counts."""
+    features = {}
+    for part_id, measured in zip(part_ids, geometry):
+        key = str(part_id)
+        if key in features:
+            continue
+        found = measured.get("pocket_features") or {}
+        features[key] = {
+            "holes": sorted(round(d, 4) for d in found.get("holes", ())),
+            "corners": sorted(
+                (dict(c) for c in found.get("corners", ())),
+                key=lambda c: (c["where"], c["r"]),
+            ),
+        }
+    return features
+
+
 def needs_pocket(features, drill_diameters):
     """Whether the pocket must cut something on this part. Drills run first and
     the pocket only rest-machines, so a part whose holes all match a selected
