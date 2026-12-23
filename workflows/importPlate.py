@@ -5,7 +5,7 @@ from ..commands.AutoArrange import AutoArrange, ApplyLayout
 from ..commands.ScreenshotEnvelope import screenshotEnvelope
 from .safety import job_document, plate_inputs, import_plate, preserve_failed_document
 from .job_status import ensure_completion_response, failure_message, post_completion, send_job_error
-from ..lib.job_safety import fingerprint
+from ..lib.job_safety import fingerprint, part_features
 
 
 def start(data, session):
@@ -63,6 +63,9 @@ def start(data, session):
                     "placements": arranged.placements,
                     "geometry": geometry,
                     "spacing": 0.26,
+                    # Holes and inside corners per part; websites that don't
+                    # know this field drop it.
+                    "features": part_features(part_ids, geometry),
                 }
                 if layout is not None:
                     arrangement.update(

@@ -6,6 +6,7 @@ import adsk.fusion
 from ..lib.job_safety import (
     JobValidationError,
     check_thickness,
+    inside_corners,
     round_hole_diameter,
     true_shape_conflicts,
 )
@@ -133,14 +134,65 @@ def _edge_shape(edge):
     return (kind, (geometry.center.x, geometry.center.y), geometry.radius)
 
 
-def _top_face_openings(face, features):
-    """Sort the inner loops of a top face into round holes and other cutouts."""
+def _edge_kind(geometry):
+    return {
+        adsk.core.Line3D.classType(): "line",
+        adsk.core.Arc3D.classType(): "arc",
+        adsk.core.Circle3D.classType(): "circle",
+    }.get(geometry.objectType, "other")
+
+
+def _coedge_shape(coedge):
+    """One edge of a loop as walked by the loop, for inside_corners: its kind,
+    end points and midpoint (x, y cm), and for arcs centre, radius and turn."""
+    edge = coedge.edge
+    evaluator = edge.evaluator
+    _, low, high = evaluator.getParameterExtents()
+    points = [evaluator.getPointAtParameter(t)[1] for t in (low, (low + high) / 2, high)]
+    start, mid, end = ((p.x, p.y) for p in points)
+    if coedge.isOpposedToEdge:
+        start, end = end, start
+    shape = {"kind": _edge_kind(edge.geometry), "start": start, "end": end, "mid": mid}
+    if shape["kind"] in ("arc", "circle"):
+        geometry = edge.geometry
+        shape["center"] = (geometry.center.x, geometry.center.y)
+        shape["radius"] = geometry.radius
+        if shape["kind"] == "arc":
+            # Three points along an arc, in the order walked, turn its way.
+            shape["ccw"] = (mid[0] - start[0]) * (end[1] - mid[1]) - (mid[1] - start[1]) * (end[0] - mid[0]) > 0
+        else:
+            shape["ccw"] = True
+    return shape
+
+
+def _loop_corners(loop, material_inside, where, features):
+    # Only a report for the website: a loop it can't read is left out rather
+    # than failing the layout check.
+    try:
+        edges = [_coedge_shape(loop.coEdges.item(i)) for i in range(loop.coEdges.count)]
+        radii = inside_corners(edges, material_inside)
+    except Exception as error:
+        adsk.core.Application.get().log(f"Inside corners not read: {error}")
+        features["corners_unread"] = True
+        return
+    for radius in radii:
+        features["corners"].append({"r": radius, "where": where})
+
+
+def _top_face_openings(face, features, top):
+    """Sort the inner loops of a top face into round holes and other cutouts.
+    On the part's top face, also note the inside corners of its outline and
+    of every opening, which a cutter cuts no tighter than its radius."""
     for loop in face.loops:
         if loop.isOuter:
+            if top:
+                _loop_corners(loop, True, "outline", features)
             continue
         diameter = round_hole_diameter([_edge_shape(e) for e in loop.edges])
         if diameter is None:
             features["cutouts"] += 1
+            if top:
+                _loop_corners(loop, False, "inside", features)
         else:
             features["holes"].append(diameter)
 
@@ -152,7 +204,7 @@ def validate(occurrence, nominal, actual):
     tol = 0.0005 * 2.54
     base_area = 0
     has_pockets = False
-    features = {"recessed": False, "cutouts": 0, "holes": []}
+    features = {"recessed": False, "cutouts": 0, "holes": [], "corners": []}
     for face in body.faces:
         geometry = face.geometry
         if geometry is None:
@@ -162,10 +214,13 @@ def validate(occurrence, nominal, actual):
         if geometry.objectType == adsk.core.Plane.classType():
             n = face_normal(face)
             if abs(n.z) > 0.99999:
+                top = n.z > 0 and face.pointOnFace.z >= high.z - tol
                 if face.loops.count > 1:
                     has_pockets = True
                     if n.z > 0:
-                        _top_face_openings(face, features)
+                        _top_face_openings(face, features, top)
+                elif top:
+                    _loop_corners(face.loops.item(0), True, "outline", features)
                 if n.z > 0 and face.pointOnFace.z < high.z - tol:
                     has_pockets = True
                     features["recessed"] = True
