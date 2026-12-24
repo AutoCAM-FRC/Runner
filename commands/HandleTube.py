@@ -116,6 +116,105 @@ def _normalize_orientation(value):
     return "vertical"
 
 
+# How far (cm) the trim stays off a slope, besides the finishing pass's lead-in
+# of a tenth of the cutter: its rapid moves must come down inside the trimmed slot.
+SLOPE_CLEARANCE = 0.0381
+SLOPE_STEPDOWN = "0.01 in"
+
+_FEEDS = (
+    "tool_spindleSpeed",
+    "tool_rampSpindleSpeed",
+    "tool_feedCutting",
+    "tool_feedEntry",
+    "tool_feedExit",
+    "tool_feedTransition",
+    "tool_feedRamp",
+    "tool_feedPlunge",
+)
+
+
+def _drill_ranges(setup):
+    """The hole diameters (cm) each of the setup's drills takes."""
+    ranges = []
+    for operation in setup.operations:
+        if operation.strategy != "drill" or operation.name == "Suppress":
+            continue
+        low, high = (
+            operation.parameters.itemByName(name).value.value
+            for name in ("holeDiameterMinimum", "holeDiameterMaximum")
+        )
+        ranges.append((low, high))
+    return ranges
+
+
+def _set_heights(operation, depth):
+    """Cut from the stock's top to `depth` cm below it."""
+    for name, expression in (
+        ("topHeight_mode", "'from stock top'"),
+        ("topHeight_offset", "0 cm"),
+        ("bottomHeight_mode", "'from stock top'"),
+        ("bottomHeight_offset", f"-{depth} cm"),
+    ):
+        operation.parameters.itemByName(name).expression = expression
+
+
+def _set_chains(operation, chains):
+    """What a contour follows: [(edges, reverse)], each an open chain."""
+    value = operation.parameters.itemByName("contours").value
+    selections = value.getCurveSelections()
+    selections.clear()
+    for edges, reverse in chains:
+        chain = selections.createNewChainSelection()
+        chain.isOpen = True
+        chain.isReverted = reverse
+        chain.inputGeometry = edges
+    value.applyCurveSelections(selections)
+
+
+def _duplicate(setup, operation):
+    """A copy of an operation in the same setup."""
+    before = {op.operationId for op in setup.operations}
+    if operation.duplicate():
+        for copy in setup.operations:
+            if copy.operationId not in before:
+                return copy
+    raise JobValidationError(f"Fusion couldn't copy {operation.name!r} for the tube's sloped end.")
+
+
+def _finish_slopes(setup, trim, faces, depth):
+    """Finish a wall's sloped ends in small steps with the trim's own cutter
+    and feeds, touching only those faces. A plain 3D contour: Steep and Shallow
+    needs the Manufacturing Extension, which lapses unless someone renews it."""
+    entry = setup.operations.createInput("contour3d")
+    entry.tool = trim.tool
+    entry.displayName = "Sloped ends"
+    operation = setup.operations.add(entry)
+    parameters = operation.parameters
+    for name in _FEEDS:
+        source, target = trim.parameters.itemByName(name), parameters.itemByName(name)
+        if source and target:
+            target.expression = source.expression
+    value = parameters.itemByName("checkSurfaceSelectionSets").value
+    groups = value.getMachineAvoidGroups()
+    for group in groups:
+        group.machineMode = adsk.cam.MachiningMode.Avoid_MachiningMode
+    slopes = groups.createNewMachineAvoidDirectSelectionGroup()
+    slopes.machineMode = adsk.cam.MachiningMode.Machine_MachiningMode
+    slopes.inputGeometry = faces
+    value.applyMachineAvoidGroups(groups)
+    for name, expression in (
+        ("maximumStepdown", SLOPE_STEPDOWN),
+        ("flatAreaMachining", "false"),
+        ("useStockToLeave", "false"),
+        # Go down at the cutting feed, never at rapid: on a long slope the
+        # first steps come down on waste the trim left.
+        ("highFeedrateMode", "'radial'"),
+        ("highFeedrate", "tool_feedCutting"),
+    ):
+        parameters.itemByName(name).expression = expression
+    _set_heights(operation, depth)
+
+
 def handleTube(template_filename: str, orientation: str = None):
     app = adsk.core.Application.get()
     ui = app.userInterface
@@ -159,20 +258,20 @@ def handleTube(template_filename: str, orientation: str = None):
     tubesTemplate = adsk.cam.CreateFromCAMTemplateInput.create()
     tubesTemplate.camTemplate = tubesTemplateFile
 
-    from .TubeGeometry import prepare, direction, lines
+    from .TubeGeometry import prepare, direction, lines, end_cuts, slope_trims, undrilled_openings
 
     body, walls = prepare(occ)
     from ..workflows.templateTools import validate_template_tool_reach
 
     # The tube operations deliberately break through the measured wall by 0.125 cm.
     validate_template_tool_reach(
-        template_path, (max(thickness for _, thickness in walls) + 0.125) / 2.54
+        template_path, (max(wall.thickness for wall in walls) + 0.125) / 2.54
     )
     expected_bounds = [bounds_signature(occ)]
     camWS.activate()
     cam = adsk.cam.CAM.cast(products.itemByProductType("CAMProductType"))
-    ordered_faces = [face for face, thickness in walls]
-    wall_depths = {face.entityToken: thickness for face, thickness in walls}
+    box = body.boundingBox
+    span = (box.minPoint.y, box.maxPoint.y)
 
     pointBox = [
         SetupWCSPoint.TOP_XMIN_YMIN.value,
@@ -186,9 +285,10 @@ def handleTube(template_filename: str, orientation: str = None):
 
     # ---- Build set-ups + apply template ----
     top = True
-    for name1, flipX, flipY, boxPoint, face in zip(
-        names, Xflip, Yflip, pointBox, ordered_faces
+    for name1, flipX, flipY, boxPoint, wall in zip(
+        names, Xflip, Yflip, pointBox, walls
     ):
+        face = wall.face
         setupInput = cam.setups.createInput(0)
         setupInput.name = name1
         setup = cam.setups.add(setupInput)
@@ -237,67 +337,53 @@ def handleTube(template_filename: str, orientation: str = None):
 
         setup.createFromCAMTemplate2(tubesTemplate)
 
+        offset = wall.thickness + 0.125
+        openings = undrilled_openings(face, _drill_ranges(setup))
         # post-template operation tweaks (yours)
-        for operation in setup.operations:
-            offset = wall_depths[face.entityToken] + 0.125
-
+        for operation in list(setup.operations):
             if operation.strategy == "pocket2d":
+                if not openings:
+                    operation.isSuppressed = True
+                    continue
                 pocketSelection: adsk.cam.CadContours2dParameterValue = (
                     operation.parameters.itemByName("pockets").value
                 )
                 chains: adsk.cam.CurveSelections = pocketSelection.getCurveSelections()
                 chains.clear()
-                chain = chains.createNewFaceContourSelection()
-                chain.inputGeometry = [face]
+                # The drills make the round holes; milling them again only
+                # fails on the ones too small for the cutter to ramp into.
+                for edges in openings:
+                    chain = chains.createNewChainSelection()
+                    chain.isOpen = False
+                    chain.inputGeometry = edges
                 pocketSelection.applyCurveSelections(chains)
 
             if operation.strategy in ("drill", "pocket2d"):
-                operation.parameters.itemByName(
-                    "topHeight_mode"
-                ).value.value = "from stock top"
-                operation.parameters.itemByName("topHeight_offset").expression = "0 cm"
-                operation.parameters.itemByName(
-                    "bottomHeight_mode"
-                ).value.value = "from stock top"
-                operation.parameters.itemByName(
-                    "bottomHeight_offset"
-                ).expression = f"-{offset} cm"
+                _set_heights(operation, offset)
 
             elif operation.strategy == "contour2d":
-                max_distance = 0
-                edgeMax = None
-                for edge in extreme_edges:
-                    curve: adsk.core.Line3D = edge.geometry
-                    if curve.objectType != adsk.core.Line3D.classType():
-                        continue
-                    p_end = curve.evaluator.getParameterAtPoint(curve.endPoint)[1]
-                    p_start = curve.evaluator.getParameterAtPoint(curve.startPoint)[1]
-                    p = p_end if p_end > p_start else p_start
-                    if p > max_distance:
-                        max_distance = p
-                        edgeMax = edge
-
-                if edgeMax:
-                    parameter: adsk.cam.CadContours2dParameterValue = (
-                        operation.parameters.itemByName("contours").value
-                    )
-                    selection: adsk.cam.CurveSelections = parameter.getCurveSelections()
-                    selection.clear()
-                    chain = selection.createNewChainSelection()
-                    chain.isOpen = True
-                    chain.isReverted = True if name1 in ("Top", "Right") else False
-                    chain.inputGeometry = [edgeMax]
-                    parameter.applyCurveSelections(selection)
-
-                operation.parameters.itemByName(
-                    "topHeight_mode"
-                ).value.value = "from stock top"
-                operation.parameters.itemByName("topHeight_offset").expression = "0 cm"
-                operation.parameters.itemByName(
-                    "bottomHeight_mode"
-                ).value.value = "from stock top"
-                operation.parameters.itemByName(
-                    "bottomHeight_offset"
-                ).expression = f"-{offset} cm"
+                radius = operation.tool.parameters.itemByName("tool_diameter").value.value / 2
+                ends = end_cuts(wall, outward, radius, span)
+                if wall.slopes:
+                    trims = slope_trims(wall, outward, (span[0] + span[1]) / 2, offset)
+                    # Only the slopes' own trim stays clear of them.
+                    rough = _duplicate(setup, operation) if ends else operation
+                    _set_chains(rough, [([edge], reverse) for edge, reverse, _ in trims])
+                    _set_heights(rough, offset)
+                    # Cut the waste off just clear of the slope, so the
+                    # finishing pass has only the wedge left on it to take.
+                    clear = max(clearance for _, _, clearance in trims) + SLOPE_CLEARANCE + radius * 0.2
+                    for parameter_name, expression in (
+                        ("useStockToLeave", "true"),
+                        ("stockToLeave", f"{clear} cm"),
+                        ("verticalStockToLeave", "0 mm"),
+                        # The slope's foot spans the cavity: go on through both side walls.
+                        ("tangentialFragmentExtensionDistance", f"{wall.thickness} cm"),
+                    ):
+                        rough.parameters.itemByName(parameter_name).expression = expression
+                    _finish_slopes(setup, rough, wall.slopes, offset)
+                if ends:
+                    _set_chains(operation, ends)
+                _set_heights(operation, offset)
 
     cam.generateAllToolpaths(skipValid=False)

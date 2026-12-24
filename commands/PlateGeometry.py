@@ -145,16 +145,19 @@ def _edge_kind(geometry):
     }.get(geometry.objectType, "other")
 
 
+def _coedge_points(coedge):
+    """Start, middle and end of one edge of a loop, as the loop walks it."""
+    evaluator = coedge.edge.evaluator
+    _, low, high = evaluator.getParameterExtents()
+    points = [evaluator.getPointAtParameter(t)[1] for t in (low, (low + high) / 2, high)]
+    return points[::-1] if coedge.isOpposedToEdge else points
+
+
 def _coedge_shape(coedge):
     """One edge of a loop as walked by the loop, for inside_corners: its kind,
     end points and midpoint (x, y cm), and for arcs centre, radius and turn."""
     edge = coedge.edge
-    evaluator = edge.evaluator
-    _, low, high = evaluator.getParameterExtents()
-    points = [evaluator.getPointAtParameter(t)[1] for t in (low, (low + high) / 2, high)]
-    start, mid, end = ((p.x, p.y) for p in points)
-    if coedge.isOpposedToEdge:
-        start, end = end, start
+    start, mid, end = ((p.x, p.y) for p in _coedge_points(coedge))
     shape = {"kind": _edge_kind(edge.geometry), "start": start, "end": end, "mid": mid}
     if shape["kind"] in ("arc", "circle"):
         geometry = edge.geometry
